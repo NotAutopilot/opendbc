@@ -225,8 +225,8 @@ def test_real_log_replay_segment2_hill_eliminates_overshoot():
     elif which == "carState":
       cs = msg.carState
       cs_rows.append((t, float(cs.vEgo), float(cs.aEgo), float(cs.vCruise)))
-    elif which == "liveLocationKalman":
-      llk = msg.liveLocationKalman
+    elif which in ("liveLocationKalman", "liveLocationKalmanDEPRECATED"):
+      llk = getattr(msg, which)
       if len(llk.calibratedOrientationNED.value) >= 2:
         llk_rows.append((t, float(llk.calibratedOrientationNED.value[1])))
 
