@@ -153,6 +153,51 @@ def test_asymmetric_low_speed_turn_in_unwind_and_vm_transition():
   assert get_max_angle_delta_vm(5.0, vm, CarControllerParams) > 6.5
 
 
+def test_engage_mid_turn_anchors_to_measured_wheel():
+  # 0000013e segment 7: lateral went active ~100 ms before panda allowed
+  # steering, at 8 m/s with the wheel near -63 deg. The limiter walked
+  # ~7 deg off the wheel and the first allowed frame latched the rate check.
+  vm = _preap_vm()
+  v_ego = 8.0
+  vm_delta = get_max_angle_delta_vm(v_ego, vm, CarControllerParams)
+  assert vm_delta < 4.0
+
+  measured = -62.8
+  request = measured - PREAP_MAX_STEER_ERROR_DEG
+  last = measured
+  for step in range(6):
+    measured = -62.8 + step * 0.4
+    last = apply_preap_steer_angle_limits(
+      request, last, v_ego, measured, False, CarControllerParams, vm,
+      panda_angle_synced=False,
+    )
+    assert last == pytest.approx(measured)
+
+  drifted = measured - 7.2
+  first = apply_preap_steer_angle_limits(
+    request, drifted, v_ego, measured, True, CarControllerParams, vm,
+    panda_angle_synced=False,
+  )
+  assert abs(first - measured) <= vm_delta + 1e-9
+
+  second = apply_preap_steer_angle_limits(
+    request, first, v_ego, measured, True, CarControllerParams, vm,
+    panda_angle_synced=True,
+  )
+  assert abs(second - first) <= vm_delta + 1e-9
+  assert abs(second - measured) > abs(first - measured)
+
+  # Same anchor on a right-hand wheel. A drifted positive command must
+  # step from the measured angle, not from the drifted one.
+  measured_r = 62.8
+  request_r = measured_r + PREAP_MAX_STEER_ERROR_DEG
+  first_r = apply_preap_steer_angle_limits(
+    request_r, measured_r + 7.2, v_ego, measured_r, True, CarControllerParams, vm,
+    panda_angle_synced=False,
+  )
+  assert abs(first_r - measured_r) <= vm_delta + 1e-9
+
+
 def _fix_epas_checksum(msg):
   addr, data, bus = msg
   data = bytearray(data)
@@ -246,3 +291,91 @@ def test_closed_loop_libsafety_accepts_all_preap_steer_commands():
       assert send_cmd(apply_last, enabled=True), (
         f"libsafety rejected angle={apply_last:.2f} at speed={speed} m/s step={idx}"
       )
+
+
+def test_engage_mid_turn_libsafety_accepts_anchored_command():
+  # The 7 deg walk from 0000013e--7 is outside the VM window at 8 m/s.
+  # Anchoring the first enabled command to the measured wheel is accepted,
+  # and the following synced steps stay accepted.
+  vm = _preap_vm()
+  packer = CANPackerSafety("tesla_preap")
+  safety = libsafety_py.libsafety
+  speed = 8.0
+  measured = -62.8
+  request = measured - PREAP_MAX_STEER_ERROR_DEG
+  vm_delta = get_max_angle_delta_vm(speed, vm, CarControllerParams)
+  dt_us = int(1e6 / 50)
+
+  def setup() -> None:
+    safety.set_safety_hooks(CarParams.SafetyModel.teslaPreap, 0)
+    safety.init_tests()
+    safety.set_controls_allowed(False)
+    safety.set_controls_allowed_lateral(False)
+    speed_msg = packer.make_can_msg_safety("ESP_B", 0, {"ESP_vehicleSpeed": speed * 3.6})
+    for _ in range(10):
+      assert safety.safety_rx_hook(speed_msg)
+
+  t_us = 0
+  epas_cnt = 0
+  das_cnt = 0
+
+  def send_epas(meas_angle: float) -> None:
+    nonlocal epas_cnt
+    msg = packer.make_can_msg_safety("EPAS_sysStatus", 0, {
+      "EPAS_internalSAS": meas_angle,
+      "EPAS_handsOnLevel": 0,
+      "EPAS_eacStatus": 2,
+      "EPAS_eacErrorCode": 0,
+      "EPAS_sysStatusCounter": epas_cnt % 16,
+    }, fix_checksum=_fix_epas_checksum)
+    epas_cnt += 1
+    assert safety.safety_rx_hook(msg)
+
+  def send_cmd(cmd_angle: float, enabled: bool) -> bool:
+    nonlocal t_us, das_cnt
+    safety.set_timer(t_us)
+    t_us += dt_us
+    msg = packer.make_can_msg_safety("DAS_steeringControl", 0, {
+      "DAS_steeringAngleRequest": cmd_angle,
+      "DAS_steeringControlType": 1 if enabled else 0,
+      "DAS_steeringControlCounter": das_cnt % 16,
+    }, fix_checksum=_fix_das_checksum)
+    das_cnt += 1
+    return safety.safety_tx_hook(msg)
+
+  setup()
+  send_epas(measured)
+  assert send_cmd(measured, enabled=False)
+
+  safety.set_controls_allowed(True)
+  safety.set_controls_allowed_lateral(True)
+  send_epas(measured)
+  assert not send_cmd(measured - 7.2, enabled=True)
+
+  setup()
+  last = measured
+  for _ in range(6):
+    send_epas(measured)
+    last = apply_preap_steer_angle_limits(
+      request, last, speed, measured, False, CarControllerParams, vm,
+      panda_angle_synced=False,
+    )
+    assert send_cmd(last, enabled=False)
+
+  safety.set_controls_allowed(True)
+  safety.set_controls_allowed_lateral(True)
+  send_epas(measured)
+  last = apply_preap_steer_angle_limits(
+    request, measured - 7.2, speed, measured, True, CarControllerParams, vm,
+    panda_angle_synced=False,
+  )
+  assert abs(last - measured) <= vm_delta + 1e-9
+  assert send_cmd(last, enabled=True)
+
+  for _ in range(8):
+    send_epas(measured)
+    last = apply_preap_steer_angle_limits(
+      request, last, speed, measured, True, CarControllerParams, vm,
+      panda_angle_synced=True,
+    )
+    assert send_cmd(last, enabled=True)

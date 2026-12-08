@@ -17,6 +17,10 @@ class PreAPCarController(CarControllerBase):
   def __init__(self, dbc_names, CP, CP_SP):
     super().__init__(dbc_names, CP, CP_SP)
     self.apply_angle_last = 0
+    # False until card reports panda controlsAllowed / controlsAllowedLateral.
+    # Steering commands stay on the measured wheel until panda can accept them.
+    self._panda_steer_allowed = False
+    self._panda_angle_synced = False
     safety_param = 0
     if getattr(self.CP, "safetyConfigs", None):
       safety_param = int(getattr(self.CP.safetyConfigs[0], "safetyParam", 0) or 0)
@@ -37,6 +41,9 @@ class PreAPCarController(CarControllerBase):
     # Matches PREAP_STEERING_PARAMS in tesla_preap.h (wheelbase=2.960, steerRatio=14.0).
     self.VM = VehicleModel(CarInterface.get_non_essential_params("TESLA_MODEL_S_PREAP"))
 
+  def set_panda_steer_allowed(self, allowed: bool) -> None:
+    self._panda_steer_allowed = bool(allowed)
+
   def update(self, CC, CC_SP, CS, now_nanos):
     del CC_SP
     actuators = CC.actuators
@@ -44,14 +51,20 @@ class PreAPCarController(CarControllerBase):
 
     # MADS drives CC.latActive on sunnypilot (controlsd_ext.get_lat_active).
     # Do not consult CS.cruiseEnabled for steer TX.
-    lat_active = CC.latActive and CS.hands_on_level < self._hands_on_disengage_level
+    # Panda only stores an enabled angle once controls are allowed. Until
+    # card reports that, keep the command on the measured wheel so the first
+    # allowed frame is inside the VM rate window.
+    lat_requested = CC.latActive and CS.hands_on_level < self._hands_on_disengage_level
+    steer_enabled = lat_requested and self._panda_steer_allowed
 
     if self.frame % 2 == 0:
       self.apply_angle_last = apply_preap_steer_angle_limits(
         actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg,
-        lat_active, CarControllerParams, self.VM)
+        steer_enabled, CarControllerParams, self.VM,
+        panda_angle_synced=self._panda_angle_synced)
+      self._panda_angle_synced = steer_enabled
       cntr = (self.frame // 2) % 16
-      can_sends.append(self.tesla_can.create_steering_control(cntr, self.apply_angle_last, lat_active))
+      can_sends.append(self.tesla_can.create_steering_control(cntr, self.apply_angle_last, steer_enabled))
       can_sends.append(self.tesla_can.create_epas_control(cntr, 1))
 
     # Reset pccEvent each tick so it expresses one-frame edge events. Without

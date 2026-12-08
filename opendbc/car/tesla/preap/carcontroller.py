@@ -34,8 +34,15 @@ def apply_preap_steer_angle_limits(
   lat_active: bool,
   limits,
   VM,
+  *,
+  panda_angle_synced: bool = True,
 ) -> float:
-  """Apply Pre-AP measured-wheel clip, asymmetric low-speed rate limit, and VM bounds."""
+  """Apply Pre-AP measured-wheel clip, asymmetric low-speed rate limit, and VM bounds.
+
+  panda_angle_synced is false until panda has accepted an enabled steering command.
+  Until then panda's desired_angle_last is the measured wheel, so the rate limit
+  anchors there instead of a command panda never stored.
+  """
   max_steer_angle = limits.ANGLE_LIMITS.STEER_ANGLE_MAX
   if not lat_active:
     return float(np.clip(steering_angle, -max_steer_angle, max_steer_angle))
@@ -49,6 +56,12 @@ def apply_preap_steer_angle_limits(
     steering_angle - PREAP_MAX_STEER_ERROR_DEG,
     steering_angle + PREAP_MAX_STEER_ERROR_DEG,
   ))
+
+  # Panda resets desired_angle_last to the measured wheel on any rejected or
+  # not-yet-allowed frame. The first accepted command has to start from that
+  # wheel, or engaging mid-turn steps outside the VM rate window and latches.
+  if not panda_angle_synced:
+    apply_angle_last = float(np.clip(steering_angle, -max_steer_angle, max_steer_angle))
 
   # Asymmetric low-speed rate cap (turn-in vs unwind), strictly bounded by VM lateral jerk.
   max_angle_delta_vm = get_max_angle_delta_vm(v_ego_raw, VM, limits)
