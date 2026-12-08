@@ -2,25 +2,17 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from opendbc.car.tesla.preap import interface
 from opendbc.car.tesla.preap import virtual_das
-from opendbc.car.tesla.preap.nap_conf import PEDAL_MAX_VALUES
+from opendbc.car.tesla.preap.constants import ACCEL_PREAP_FOLLOW
+from opendbc.car.tesla.preap.nap_conf import PEDAL_BP, PEDAL_MAX_VALUES
 
 
 CAPTURE_SPEED = 31.394  # m/s, mean over 4.7 seconds before the speed step
 CAPTURE_STEADY_OUTER_ACCEL = 0.37296  # m/s², mean over the same window
-CAPTURE_STEADY_PEDAL_DI = 16.651  # median decoded enabled 0x551 command
-# Solving the deployed feedforward mapping at the values above gives 4.997 DI.
-# This is inferred controller zero-torque state, not pedal calibration voltage.
-CAPTURE_INFERRED_ZERO_TORQUE_DI = 5.0
-HIGH_SPEED_FALLBACK_FIELD_SCALE = 0.65
-
-
-class CapturedZeroTorque:
-  def get(self, _v_ego):
-    return CAPTURE_INFERRED_ZERO_TORQUE_DI
 
 
 @pytest.mark.parametrize(
@@ -50,11 +42,11 @@ def test_highway_speed_step_bounds_pedal_command_rise(monkeypatch):
     "nap_conf",
     SimpleNamespace(get_pedal_profile_values=lambda: PEDAL_MAX_VALUES),
   )
-  monkeypatch.setattr(virtual_das, "get_zero_torque", lambda: CapturedZeroTorque())
 
   _, accel_max = interface.get_preap_accel_limits(CAPTURE_SPEED)
   controller = virtual_das.VirtualDAS(dt=0.02)
-  pedal_di = 0.0
+  coast = virtual_das.coast_di(CAPTURE_SPEED)
+  pedal_di = coast
 
   for _ in range(200):
     pedal_di = controller.update(
@@ -65,10 +57,8 @@ def test_highway_speed_step_bounds_pedal_command_rise(monkeypatch):
       freeze_integrator=True,
     )
   steady_pedal_di = pedal_di
-  calibrated_capture_bound_di = CAPTURE_INFERRED_ZERO_TORQUE_DI + HIGH_SPEED_FALLBACK_FIELD_SCALE * (
-    CAPTURE_STEADY_PEDAL_DI - CAPTURE_INFERRED_ZERO_TORQUE_DI
-  )
-  assert CAPTURE_INFERRED_ZERO_TORQUE_DI < steady_pedal_di <= calibrated_capture_bound_di
+  max_pedal_di = float(np.interp(CAPTURE_SPEED, PEDAL_BP, PEDAL_MAX_VALUES))
+  assert coast < steady_pedal_di < max_pedal_di
 
   pedal_commands = []
   for _ in range(50):
@@ -83,6 +73,24 @@ def test_highway_speed_step_bounds_pedal_command_rise(monkeypatch):
 
   pedal_rise_di = max(pedal_commands) - steady_pedal_di
   assert 1.0 <= pedal_rise_di <= 7.0
+
+
+@pytest.mark.parametrize(
+  ("personality", "expected_accel"),
+  (
+    (0, 1.0),
+    (1, 0.9),
+    (2, 0.8),
+  ),
+)
+def test_standstill_launch_accel_limits(monkeypatch, personality, expected_accel):
+  params = SimpleNamespace(get=lambda _key, return_default: str(personality).encode())
+  monkeypatch.setattr(interface, "_params", params)
+
+  _, accel_max = interface.get_preap_accel_limits(0.0)
+
+  assert accel_max == pytest.approx(expected_accel)
+  assert ACCEL_PREAP_FOLLOW[0] == pytest.approx(0.8)
 
 
 @pytest.mark.parametrize(

@@ -6,8 +6,8 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.preap.interface import get_preap_accel_limits
-from opendbc.car.tesla.pedal.controller import get_zero_torque, PEDAL_RAMP_RATE_UP
-from opendbc.car.tesla.preap.virtual_das import VirtualDAS
+from opendbc.car.tesla.preap.constants import PEDAL_RAMP_RATE_UP
+from opendbc.car.tesla.preap.virtual_das import VirtualDAS, coast_di
 from opendbc.car.tesla.preap.teslacan import TeslaCANPreAP
 from opendbc.car.tesla.values import CANBUS, CruiseButtons
 from opendbc.car.carlog import carlog
@@ -177,7 +177,7 @@ class PedalAuthority:
 
 
 class PreAPLongController:
-  """Pedal-mode longitudinal: VirtualDAS, zero-torque, command authority.
+  """Pedal-mode longitudinal: VirtualDAS and command authority.
 
   Stalk-CC spoofs (CANCEL / SET_ACCEL) live in StockCCSpoofer.
   Communicates with the spoofer via CarState flags only.
@@ -235,8 +235,7 @@ class PreAPLongController:
     if requested_long_rising:
       # Seed the disabled acquisition frames at coast, but do not initialize
       # command dynamics until feedback proves the pedal accepted authority.
-      zero_torque_di = get_zero_torque().get(CS.out.vEgo)
-      self.prev_pedal_di = max(CS.pedal_interceptor_value, zero_torque_di)
+      self.prev_pedal_di = max(CS.pedal_interceptor_value, coast_di(CS.out.vEgo))
       CS.pedal_first_enabled_mono_time = 0
     elif not hasattr(CS, 'pedal_first_enabled_mono_time'):
       CS.pedal_first_enabled_mono_time = 0
@@ -263,27 +262,16 @@ class PreAPLongController:
       if pedal_action == PedalCommandAction.ACQUIRE:
         self.preap_long_engage_frame = frame
         self.preap_long_handoff_slew_active = True
-        zero_torque_di = get_zero_torque().get(CS.out.vEgo)
-        self.prev_pedal_di = max(CS.pedal_interceptor_value, zero_torque_di)
+        self.prev_pedal_di = max(CS.pedal_interceptor_value, coast_di(CS.out.vEgo))
         self.vdas.reset(
           measured_accel=CS.out.aEgo,
           commanded_accel=0.0,
-          pedal_di_init=self.prev_pedal_di,
           preserve_grade=True,
         )
         _, self.engage_a_max = get_preap_accel_limits(CS.out.vEgo)
 
       if use_pedal and pedal_action not in (PedalCommandAction.ACQUIRE, PedalCommandAction.ENABLE):
         self.vdas.observe(CS.out.aEgo, list(CC.orientationNED))
-
-      if use_pedal:
-        get_zero_torque().update(
-          CS.pedal.torque_level,
-          self.prev_pedal_di,
-          CS.out.vEgo,
-          control_active=pedal_action in (PedalCommandAction.ACQUIRE, PedalCommandAction.ENABLE),
-          accel_command=self.vdas.jerk_limiter.a_limited,
-        )
 
       if pedal_action == PedalCommandAction.RESET:
         self._append_pedal_command(can_sends, CS, tesla_can.create_pedal_command(0, enable=0))
@@ -339,7 +327,7 @@ class PreAPLongController:
             pedal_control_active=True,
             in_engage_grace=in_engage_grace,
             pedal_di=self.prev_pedal_di,
-            limited_accel=self.vdas.jerk_limiter.a_limited,
+            limited_accel=self.vdas.last_a_cmd,
             actual_accel=CS.out.aEgo,
             v_ego=CS.out.vEgo,
           )
@@ -373,7 +361,7 @@ class PreAPLongController:
       CS.pedal_authority_state = int(self.pedal_authority.state)
       CS.pedal_authority_action = int(pedal_action)
 
-    CS.vdas_limited_accel = float(self.vdas.jerk_limiter.a_limited)
+    CS.vdas_limited_accel = float(self.vdas.last_a_cmd)
     # This is the controller's DI-domain command/seed. RESET preserves the
     # coast seed even though its disabled wire command carries zero.
     CS.pedal_command_di = float(self.prev_pedal_di)

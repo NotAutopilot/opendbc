@@ -23,7 +23,6 @@ DEFAULT_CONFIG = {
   'double_pull_window_ms': 400,
   'use_pedal': False,
   'pedal_calibrated': False,
-  'accel_profile': 'Chill',
   'pedal_can_zero': False,
   'pedal_profile': 'P85+',
   'pedal_min': 0,
@@ -67,15 +66,6 @@ PEDAL_BP = [0., 5., 12., 20., 30., 40.]
 # well below S85 where oscillation starts. Same gain for all trims —
 # the motor's torque curve handles the rest.
 PEDAL_MAX_VALUES = [50., 58., 66., 74., 82., 90.]
-
-# Planner acceleration envelopes by personality
-ACCEL_LOOKUP_BP = [0.0, 1.3, 7.5, 15.0, 25.0, 40.0]  # m/s
-ACCEL_MAX_PROFILES = {
-  'Chill': [0.3, 0.7, 0.9, 0.7, 0.6, 0.5],
-  'Standard': [0.3, 0.9, 1.2, 1.0, 0.8, 0.6],
-  'MadMax': [0.3, 1.6, 1.9, 1.5, 1.2, 1.0],
-}
-ACCEL_MAX_DEFAULT = ACCEL_MAX_PROFILES['Chill']
 
 
 def transform_di_to_pedal(val, pedal_zero, pedal_factor):
@@ -301,16 +291,6 @@ class NAPConf:
   def double_pull_window_ms(self, value):
     self._put('double_pull_window_ms', max(300, min(1500, int(value))))
 
-  @property
-  def accel_profile(self):
-    val = self._get('accel_profile', 'Chill')
-    return val if val in ACCEL_MAX_PROFILES else 'Chill'
-
-  @accel_profile.setter
-  def accel_profile(self, value):
-    if value in ACCEL_MAX_PROFILES:
-      self._put('accel_profile', value)
-
   # Pedal calibration
 
   @property
@@ -390,9 +370,6 @@ class NAPConf:
   def get_pedal_profile_values(self):
     return PEDAL_MAX_VALUES
 
-  def get_accel_profile_values(self):
-    return ACCEL_MAX_PROFILES.get(self.accel_profile, ACCEL_MAX_DEFAULT)
-
   def di_to_pedal(self, val):
     return transform_di_to_pedal(val, self.pedal_zero, self.pedal_factor)
 
@@ -411,7 +388,6 @@ class NAPConf:
     print("  [LONGITUDINAL]")
     print(f"    Pedal Enabled:        {'ON' if self.use_pedal else 'OFF'}")
     print(f"    Pedal Calibrated:     {'YES' if self.pedal_calibrated else 'NO'}")
-    print(f"    Accel Profile:        {self.accel_profile}")
     print("")
     print("  [PEDAL CALIBRATION]")
     print(f"    Pedal Min (raw):      {self.pedal_min}")
@@ -435,7 +411,6 @@ class NAPConf:
       'double_pull_window_ms': self.double_pull_window_ms,
       'use_pedal': self.use_pedal,
       'pedal_calibrated': self.pedal_calibrated,
-      'accel_profile': self.accel_profile,
       'pedal_min': self.pedal_min,
       'pedal_max': self.pedal_max,
       'pedal_calib_min': self.pedal_calib_min,
