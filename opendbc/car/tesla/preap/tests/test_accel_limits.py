@@ -18,7 +18,6 @@ CAPTURE_STEADY_OUTER_ACCEL = 0.37296  # m/s², mean over the same window
 @pytest.mark.parametrize(
   ("personality", "maximum_accel"),
   (
-    (0, 0.70),
     (1, 0.60),
     (2, 0.50),
   ),
@@ -75,10 +74,16 @@ def test_highway_speed_step_bounds_pedal_command_rise(monkeypatch):
   assert 1.0 <= pedal_rise_di <= 7.0
 
 
+@pytest.mark.parametrize("speed", [0.0, 0.65, 1.3, 7.5, 15.0, 25.0, 30.0, 31.35, 40.0, 45.0])
+def test_aggressive_matches_tinkla_pedal_madmax(monkeypatch, speed):
+  monkeypatch.setattr(interface, "_params", SimpleNamespace(get=lambda _key, return_default: b"0"))
+  expected = np.interp(speed, [0.0, 1.3, 7.5, 15.0, 25.0, 40.0], [0.3, 1.6, 1.9, 1.5, 1.2, 1.0])
+  assert interface.get_preap_accel_limits(speed) == pytest.approx((-1.5, expected))
+
+
 @pytest.mark.parametrize(
   ("personality", "expected_accel"),
   (
-    (0, 1.0),
     (1, 0.9),
     (2, 0.8),
   ),
@@ -96,7 +101,6 @@ def test_standstill_launch_accel_limits(monkeypatch, personality, expected_accel
 @pytest.mark.parametrize(
   ("personality", "expected_accel"),
   (
-    (0, 1.0),
     (1, 0.9),
     (2, 0.8),
   ),

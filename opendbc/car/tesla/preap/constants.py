@@ -1,16 +1,11 @@
 # Pre-AP pedal accel envelopes, mapped to openpilot Driving Personality toggle.
 # Breakpoints are speed in m/s; values are max accel in m/s².
-# Based on Tinkla Pedal profiles but reduced for feedforward architecture:
-# Tinkla uses PID which naturally dampens the ramp to the ceiling; our kf=1.0
-# feedforward passes MPC targets straight through, so the ceilings must be
-# lower to get the same feel.
-#   aggressive(0) → spirited but controlled
-#   standard(1)   → smooth daily driver
-#   relaxed(2)    → gentle, minimal push
+# Aggressive matches Tinkla's Pre-AP pedal MadMax curve. Its extra 30 m/s
+# point lies one third of the way from 1.2 at 25 m/s to 1.0 at 40 m/s.
 ACCEL_PREAP_BP = [0.0, 1.3, 7.5, 15.0, 25.0, 30.0, 40.0]  # m/s
 #                  0    3    17    33    56    67    90  mph
 ACCEL_PREAP_PROFILES = {
-  0: [1.0, 1.0, 1.1, 1.0, 0.85, 0.7, 0.6],  # aggressive
+  0: [0.3, 1.6, 1.9, 1.5, 1.2, (2 * 1.2 + 1.0) / 3, 1.0],  # aggressive
   1: [0.9, 0.9, 1.0, 0.9, 0.8, 0.6, 0.5],  # standard
   2: [0.8, 0.8, 0.9, 0.8, 0.7, 0.5, 0.45],  # relaxed
 }
