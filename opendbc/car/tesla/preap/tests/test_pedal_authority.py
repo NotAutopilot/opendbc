@@ -13,13 +13,10 @@ from opendbc.car.tesla.preap.carcontroller import (
   RegenDecelMonitor,
 )
 from opendbc.car.tesla.preap.engagement import PreAPEngagement
-from opendbc.car.tesla.preap.nap_conf import PEDAL_DI_ZERO, PEDAL_MAX_VALUES
+from opendbc.car.tesla.preap.nap_conf import PEDAL_MAX_VALUES
 from opendbc.car.tesla.preap.pedal_feedback import PedalFeedback
 from opendbc.car.tesla.preap.teslacan import GAS_COMMAND_ID, PEDAL_D, PEDAL_M1, TeslaCANPreAP
-from opendbc.car.tesla.pedal.controller import (
-  PEDAL_RAMP_RATE_UP,
-  PedalZeroTorque,
-)
+from opendbc.car.tesla.preap.virtual_das import coast_di
 
 
 def _pedal_conf():
@@ -31,20 +28,10 @@ def _pedal_conf():
   )
 
 
-def _zero_torque():
-  return SimpleNamespace(
-    get=lambda _v_ego: PEDAL_DI_ZERO,
-    update=lambda *_args, **_kwargs: None,
-  )
-
-
 @pytest.fixture
 def controller_env(monkeypatch):
-  zero_torque = _zero_torque()
   monkeypatch.setattr('opendbc.car.tesla.preap.carcontroller.nap_conf', _pedal_conf())
-  monkeypatch.setattr('opendbc.car.tesla.preap.carcontroller.get_zero_torque', lambda: zero_torque)
   monkeypatch.setattr('opendbc.car.tesla.preap.virtual_das.nap_conf', _pedal_conf())
-  monkeypatch.setattr('opendbc.car.tesla.preap.virtual_das.get_zero_torque', lambda: zero_torque)
 
   feedback = PedalFeedback()
   feedback.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 1}, 0)
@@ -351,7 +338,7 @@ def test_reset_frames_preserve_coast_seed(controller_env):
 
   assert len(sent) == 1
   assert not _decode_pedal_command(sent[0]).enabled
-  assert controller.prev_pedal_di == pytest.approx(3.0)
+  assert controller.prev_pedal_di == pytest.approx(coast_di(cs.out.vEgo))
 
 
 def test_controller_failure_drops_only_longitudinal_and_latches_unavailable(controller_env):
@@ -438,7 +425,7 @@ def test_enabled_command_publishes_actual_counter_and_replay_timestamp(controlle
   assert cs.pedal_authority_action == int(PedalCommandAction.ACQUIRE)
   assert cs.pedal_command_counter == _decode_pedal_command(first[0]).idx
   assert cs.pedal_first_enabled_mono_time == 123456789
-  assert cs.vdas_limited_accel == pytest.approx(controller.vdas.jerk_limiter.a_limited)
+  assert cs.vdas_limited_accel == pytest.approx(controller.vdas.last_a_cmd)
   assert cs.pedal_command_di == pytest.approx(controller.prev_pedal_di)
 
   second = controller.update(
@@ -592,7 +579,7 @@ def test_non_timeout_gas_override_release_has_no_launch_for_1p5_seconds(
   for frame in range(460, 612, 2):
     commands = controller.update(cc, cs, frame=frame, tesla_can=tesla_can, can_bus_party=0)
     release_commands.extend(_decode_pedal_command(command) for command in commands)
-    limited_acceleration_by_frame[frame] = controller.vdas.jerk_limiter.a_limited
+    limited_acceleration_by_frame[frame] = controller.vdas.last_a_cmd
 
   assert release_commands
   assert all(command.enabled for command in release_commands)
@@ -600,9 +587,10 @@ def test_non_timeout_gas_override_release_has_no_launch_for_1p5_seconds(
     current.command - previous.command
     for previous, current in zip(release_commands, release_commands[1:], strict=False)
   ]
-  assert release_commands[0].command < 0.1
+  assert release_commands[0].command == pytest.approx(coast_di(cs.out.vEgo), abs=0.1)
   assert max(command_steps) < 1.0, command_steps
-  assert limited_acceleration_by_frame[508] < 0.4
+  assert limited_acceleration_by_frame[460] == pytest.approx(0.0)
+  assert limited_acceleration_by_frame[480] <= 0.4 * engage_a_max + 1e-6
   assert limited_acceleration_by_frame[610] == pytest.approx(cc.actuators.accel)
   assert not controller.preap_long_handoff_slew_active
 
@@ -636,131 +624,9 @@ def test_gas_override_timeout_rearm_has_no_launch(controller_env):
   first_command = _decode_pedal_command(first_enabled[0])
   assert first_command.enabled
   assert controller.preap_long_engage_frame == 464
-  assert first_command.command < PEDAL_RAMP_RATE_UP - 1.0
-  assert controller.vdas.jerk_limiter.a_limited < 0.2
-  assert controller.vdas.grade_estimator.pitch_lp.x > 0.02
-
-
-def test_zero_torque_anchor_converges_without_a_command_step():
-  zero_torque = PedalZeroTorque()
-
-  # The configured actuator delay exceeds 0.48s, so no candidate may be
-  # accepted before this observation window settles.
-  for _ in range(24):
-    zero_torque.update(
-      torque_level=-0.5,
-      current_pedal_di=6.0,
-      v_ego=17.0,
-      control_active=True,
-      accel_command=0.0,
-    )
-  assert zero_torque.value == pytest.approx(PEDAL_DI_ZERO)
-
-  zero_torque.update(
-    torque_level=-0.5,
-    current_pedal_di=6.0,
-    v_ego=17.0,
-    control_active=True,
-    accel_command=0.0,
-  )
-  assert zero_torque.value == pytest.approx(0.1)
-
-  for _ in range(100):
-    zero_torque.update(
-      torque_level=-0.5,
-      current_pedal_di=6.0,
-      v_ego=17.0,
-      control_active=True,
-      accel_command=0.0,
-    )
-  assert zero_torque.value == pytest.approx(6.0)
-
-
-def test_zero_torque_anchor_ignores_inactive_pedal_feedback():
-  zero_torque = PedalZeroTorque()
-
-  for _ in range(100):
-    zero_torque.update(
-      torque_level=-0.5,
-      current_pedal_di=6.0,
-      v_ego=17.0,
-      control_active=False,
-      accel_command=0.0,
-    )
-
-  assert zero_torque.value == pytest.approx(PEDAL_DI_ZERO)
-
-
-@pytest.mark.parametrize(
-  ("control_active", "accel_command"),
-  ((False, 0.0), (True, 0.3)),
-)
-def test_zero_torque_anchor_freezes_across_invalid_observations(control_active, accel_command):
-  zero_torque = PedalZeroTorque()
-
-  for _ in range(25):
-    zero_torque.update(
-      torque_level=-0.5,
-      current_pedal_di=6.0,
-      v_ego=17.0,
-      control_active=True,
-      accel_command=0.0,
-    )
-  frozen_value = zero_torque.value
-  assert frozen_value == pytest.approx(0.1)
-
-  for _ in range(100):
-    zero_torque.update(
-      torque_level=-0.5,
-      current_pedal_di=6.0,
-      v_ego=17.0,
-      control_active=control_active,
-      accel_command=accel_command,
-    )
-  assert zero_torque.value == pytest.approx(frozen_value)
-
-  # A newly valid observation must settle again before adaptation resumes.
-  for _ in range(24):
-    zero_torque.update(
-      torque_level=-0.5,
-      current_pedal_di=6.0,
-      v_ego=17.0,
-      control_active=True,
-      accel_command=0.0,
-    )
-  assert zero_torque.value == pytest.approx(frozen_value)
-
-  zero_torque.update(
-    torque_level=-0.5,
-    current_pedal_di=6.0,
-    v_ego=17.0,
-    control_active=True,
-    accel_command=0.0,
-  )
-  assert zero_torque.value == pytest.approx(frozen_value + 0.1)
-
-
-def test_acceleration_trace_cannot_reanchor_zero_torque_or_hit_backstop(controller_env, monkeypatch):
-  controller, cc, cs, tesla_can = controller_env
-  zero_torque = PedalZeroTorque()
-  monkeypatch.setattr('opendbc.car.tesla.preap.carcontroller.get_zero_torque', lambda: zero_torque)
-  monkeypatch.setattr('opendbc.car.tesla.preap.virtual_das.get_zero_torque', lambda: zero_torque)
-
-  _activate_longitudinal(cc, cs)
-  cc.actuators.accel = 0.31
-  commands = []
-  for update_index, frame in enumerate(range(0, 360, 2)):
-    cs.pedal.torque_level = -0.5 if update_index == 150 else -20.0
-    sent = controller.update(cc, cs, frame=frame, tesla_can=tesla_can, can_bus_party=0)
-    commands.extend(_decode_pedal_command(command).command for command in sent)
-
-  command_steps = [current - previous for previous, current in zip(commands, commands[1:], strict=False)]
-  consecutive_backstop_steps = any(
-    first >= PEDAL_RAMP_RATE_UP - 0.1 and second >= PEDAL_RAMP_RATE_UP - 0.1
-    for first, second in zip(command_steps, command_steps[1:], strict=False)
-  )
-  assert zero_torque.value == pytest.approx(PEDAL_DI_ZERO)
-  assert not consecutive_backstop_steps
+  assert first_command.command == pytest.approx(coast_di(cs.out.vEgo), abs=0.1)
+  assert controller.vdas.last_a_cmd < 0.2
+  assert abs(controller.vdas.grade_estimator.pitch_hp.x) < 0.005
 
 
 def test_max_regen_does_not_prompt_when_requested_decel_is_delivered(controller_env):
@@ -771,14 +637,14 @@ def test_max_regen_does_not_prompt_when_requested_decel_is_delivered(controller_
   max_regen_prompted = False
   for frame in range(0, 400, 2):
     # Model delivered deceleration as a one-update response to the controller's
-    # previous jerk-limited command, beginning from the vehicle's current zero.
-    cs.out.aEgo = controller.vdas.jerk_limiter.a_limited
+    # previous commanded acceleration, beginning from the vehicle's current zero.
+    cs.out.aEgo = controller.vdas.last_a_cmd
     # CarController clears edge events before each PreAP controller update.
     cs.pccEvent = None
     controller.update(cc, cs, frame=frame, tesla_can=tesla_can, can_bus_party=0)
     max_regen_prompted |= cs.pccEvent == "pedalMaxRegen"
 
-  assert controller.vdas.jerk_limiter.a_limited == pytest.approx(cc.actuators.accel)
+  assert controller.vdas.last_a_cmd == pytest.approx(cc.actuators.accel)
   assert controller.prev_pedal_di < -4.75
   assert not max_regen_prompted
 
