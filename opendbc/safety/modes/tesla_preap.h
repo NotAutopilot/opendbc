@@ -754,14 +754,13 @@ static bool tesla_preap_tx_hook(const CANPacket_t *msg) {
     .frequency = 50U,
   };
 
-  // Pre-AP Model S is physically the same car as HW1/HW2/HW3 Model S.
-  // These values MUST match VehicleModel(TESLA_MODEL_S_HW3) in carcontroller.py.
-  // Verified: mass=2100+STD_CARGO_KG, wheelbase=2.960, steerRatio=15.0
+  // Pre-AP Model S steering geometry.
+  // These values MUST match VehicleModel(TESLA_MODEL_S_PREAP) in preap/sp/carcontroller.py.
+  // Verified: wheelbase=2.960, centerToFrontRatio=0.5, steerRatio=14.0
   //           → slip_factor = -0.0005666 (calc_slip_factor)
-  // Confirmed by Lukas (xnor-tech, former comma employee, Tesla port author).
   const AngleSteeringParams PREAP_STEERING_PARAMS = {
     .slip_factor = -0.0005666,
-    .steer_ratio = 15.,
+    .steer_ratio = 14.,
     .wheelbase = 2.96,
   };
 

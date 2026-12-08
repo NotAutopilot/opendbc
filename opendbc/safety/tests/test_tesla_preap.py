@@ -5,7 +5,7 @@ from opendbc.car import scale_rot_inertia_per_mass, scale_tire_stiffness_per_mas
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.tesla.values import CAR, CarControllerParams
 from opendbc.car.structs import CarParams
-from opendbc.car.vehicle_model import VehicleModel
+from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import CANPackerSafety
@@ -463,6 +463,12 @@ class TeslaPreAPTestMixin(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       should_tx = aeb_event == 0
       self.assertEqual(should_tx, self._tx(msg),
                        f"AEB event {aeb_event} should {'pass' if should_tx else 'block'}")
+
+  def test_vm_params_match_safety(self):
+    # PREAP_STEERING_PARAMS in tesla_preap.h must stay synced with TESLA_MODEL_S_PREAP VehicleModel.
+    self.assertEqual(self.VM.sR, 14.0)
+    self.assertAlmostEqual(self.VM.l, 2.96, places=6)
+    self.assertAlmostEqual(calc_slip_factor(self.VM), -0.0005666, places=6)
 
   def test_lateral_accel_limit(self):
     # Verify VM-based lateral accel limits constrain steering at speed.

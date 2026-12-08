@@ -1,8 +1,11 @@
 from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.interfaces import CarControllerBase
-from opendbc.car.lateral import apply_steer_angle_limits_vm
-from opendbc.car.tesla.preap.carcontroller import PreAPLongController, init_preap_can
+from opendbc.car.tesla.preap.carcontroller import (
+  PreAPLongController,
+  apply_preap_steer_angle_limits,
+  init_preap_can,
+)
 from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.preap.stock_cc_spoofer import StockCCSpoofer
@@ -31,7 +34,7 @@ class PreAPCarController(CarControllerBase):
     self.radar_vin_idx = 0
 
     from opendbc.car.tesla.interface import CarInterface
-    # Same CarSpecs as NAP's HW3 VehicleModel; PREAP is the wired candidate.
+    # Matches PREAP_STEERING_PARAMS in tesla_preap.h (wheelbase=2.960, steerRatio=14.0).
     self.VM = VehicleModel(CarInterface.get_non_essential_params("TESLA_MODEL_S_PREAP"))
 
   def update(self, CC, CC_SP, CS, now_nanos):
@@ -44,7 +47,7 @@ class PreAPCarController(CarControllerBase):
     lat_active = CC.latActive and CS.hands_on_level < self._hands_on_disengage_level
 
     if self.frame % 2 == 0:
-      self.apply_angle_last = apply_steer_angle_limits_vm(
+      self.apply_angle_last = apply_preap_steer_angle_limits(
         actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg,
         lat_active, CarControllerParams, self.VM)
       cntr = (self.frame // 2) % 16

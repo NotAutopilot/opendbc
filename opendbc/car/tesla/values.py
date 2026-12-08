@@ -70,7 +70,7 @@ class CAR(Platforms):
   )
   TESLA_MODEL_S_PREAP = TeslaPlatformConfig(
     [CarDocs("Tesla Model S (Pre-AP) 2012-14", "All", car_parts=CarParts.common([CarHarness.tesla_model_s_hw1]))],
-    CarSpecs(wheelbase=2.960, steerRatio=15.0),
+    CarSpecs(wheelbase=2.960, steerRatio=14.0),
     {
       Bus.chassis: 'tesla_preap',
       Bus.party: 'tesla_preap',

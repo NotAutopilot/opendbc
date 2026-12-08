@@ -54,6 +54,15 @@ VDAS_AEGO_FILTER_RC = 0.25
 # Limits one-frame sensor/source discontinuities.
 VDAS_EGO_JERK_MAX = 5.0  # m/s³
 
+# Pre-AP EPAS steering angle limits (50 Hz command rate = 20 ms/frame).
+# EPAS faults at 12 deg/frame at standstill; keeping turn-in at 7.5 deg/frame
+# (375 deg/s) and unwind at 8.5 deg/frame (425 deg/s) unblocks low-speed
+# turn-in and unwind below ~6 m/s while staying inside the VM lateral-jerk
+# curve and well below the standstill fault threshold.
+PREAP_MAX_ANGLE_RATE_UP = 7.5     # deg/frame @ 50 Hz (375 deg/s)
+PREAP_MAX_ANGLE_RATE_DOWN = 8.5   # deg/frame @ 50 Hz (425 deg/s)
+PREAP_MAX_STEER_ERROR_DEG = 20.0  # max command offset from measured steering wheel
+
 # EPAS hands-on disengage/pause threshold encoded in safetyParam bits 8-9.
 # Encoded 0 is the legacy default (level 2). Explicit 1/2/3 are accepted.
 HANDS_ON_DISENGAGE_LEVEL_DEFAULT = 2

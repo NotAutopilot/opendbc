@@ -4,9 +4,15 @@ import numpy as np
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus
+from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.preap.interface import get_preap_accel_limits
-from opendbc.car.tesla.preap.constants import PEDAL_RAMP_RATE_UP
+from opendbc.car.tesla.preap.constants import (
+  PEDAL_RAMP_RATE_UP,
+  PREAP_MAX_ANGLE_RATE_DOWN,
+  PREAP_MAX_ANGLE_RATE_UP,
+  PREAP_MAX_STEER_ERROR_DEG,
+)
 from opendbc.car.tesla.preap.virtual_das import VirtualDAS, coast_di
 from opendbc.car.tesla.preap.teslacan import TeslaCANPreAP
 from opendbc.car.tesla.values import CANBUS, CruiseButtons
@@ -18,6 +24,52 @@ def init_preap_can(dbc_names, packers):
   tesla_can = TeslaCANPreAP(packers)
   tesla_can.pedal_can_bus = nap_conf.pedal_can_bus
   return tesla_can
+
+
+def apply_preap_steer_angle_limits(
+  apply_angle: float,
+  apply_angle_last: float,
+  v_ego_raw: float,
+  steering_angle: float,
+  lat_active: bool,
+  limits,
+  VM,
+) -> float:
+  """Apply Pre-AP measured-wheel clip, asymmetric low-speed rate limit, and VM bounds."""
+  max_steer_angle = limits.ANGLE_LIMITS.STEER_ANGLE_MAX
+  if not lat_active:
+    return float(np.clip(steering_angle, -max_steer_angle, max_steer_angle))
+
+  v_ego_raw = max(v_ego_raw, 1.0)
+
+  # Clip target to within ±20 deg of measured steering wheel before rate-limiting
+  # so a lagging wheel never induces a single-frame jump past panda's jerk check.
+  target_angle = float(np.clip(
+    apply_angle,
+    steering_angle - PREAP_MAX_STEER_ERROR_DEG,
+    steering_angle + PREAP_MAX_STEER_ERROR_DEG,
+  ))
+
+  # Asymmetric low-speed rate cap (turn-in vs unwind), strictly bounded by VM lateral jerk.
+  max_angle_delta_vm = get_max_angle_delta_vm(v_ego_raw, VM, limits)
+  max_delta_up = min(max_angle_delta_vm, PREAP_MAX_ANGLE_RATE_UP)
+  max_delta_down = min(max_angle_delta_vm, PREAP_MAX_ANGLE_RATE_DOWN)
+
+  if apply_angle_last > 0.0:
+    low = max(apply_angle_last - max_delta_down, -max_delta_up)
+    high = apply_angle_last + max_delta_up
+  elif apply_angle_last < 0.0:
+    low = apply_angle_last - max_delta_up
+    high = min(apply_angle_last + max_delta_down, max_delta_up)
+  else:
+    low = -max_delta_up
+    high = max_delta_up
+
+  new_apply_angle = float(np.clip(target_angle, low, high))
+
+  # Enforce VM lateral-accel bound and absolute EPAS angle limit last so panda never rejects.
+  max_angle = min(get_max_angle_vm(v_ego_raw, VM, limits), max_steer_angle)
+  return float(np.clip(new_apply_angle, -max_angle, max_angle))
 
 
 # Grace period after engage: ramp accel limit from 0 → full over this window.
