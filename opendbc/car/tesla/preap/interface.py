@@ -76,11 +76,8 @@ def get_preap_params(ret, fingerprint):
   ret.vEgoStarting = 0.1
   ret.stoppingDecelRate = 1.0
 
-  # Pre-AP Model S is physically the same platform as HW1/HW2/HW3 Model S.
-  # Vehicle params (mass=2100, wheelbase=2.960, steerRatio=15.0) come from
-  # CarSpecs in values.py — do NOT override them here to avoid double-counting
-  # STD_CARGO_KG (the framework adds it automatically).
-  # Confirmed by Lukas (xnor-tech): identical to HW3.
+  # Pre-AP Model S wheelbase and steer ratio come from CarSpecs in values.py.
+  # The bicycle model is mass-normalized, so curb mass is not a CarSpecs field.
   ret.centerToFront = ret.wheelbase * 0.5
 
   return ret

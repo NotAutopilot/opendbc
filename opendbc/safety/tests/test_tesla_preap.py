@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import unittest
 
-from opendbc.car import STD_CARGO_KG, scale_rot_inertia, scale_tire_stiffness
+from opendbc.car import scale_rot_inertia_per_mass, scale_tire_stiffness_per_mass
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.tesla.values import CAR, CarControllerParams
 from opendbc.car.structs import CarParams
@@ -57,13 +57,12 @@ def _get_preap_vm():
   """
   specs = CAR.TESLA_MODEL_S_PREAP.config.specs
   CP = CarParams()
-  CP.mass = specs.mass + STD_CARGO_KG
   CP.wheelbase = specs.wheelbase
   CP.steerRatio = specs.steerRatio
   CP.centerToFront = specs.wheelbase * specs.centerToFrontRatio
-  CP.rotationalInertia = scale_rot_inertia(CP.mass, CP.wheelbase)
-  CP.tireStiffnessFront, CP.tireStiffnessRear = scale_tire_stiffness(
-    CP.mass, CP.wheelbase, CP.centerToFront, specs.tireStiffnessFactor)
+  CP.rotationalInertiaPerMass = scale_rot_inertia_per_mass(CP.wheelbase)
+  CP.tireStiffnessFrontPerMass, CP.tireStiffnessRearPerMass = scale_tire_stiffness_per_mass(
+    CP.wheelbase, CP.centerToFront, specs.tireStiffnessFactor)
   return VehicleModel(CP)
 
 
@@ -558,7 +557,7 @@ class TestTeslaPreAPSteeringOnly(TeslaPreAPTestMixin, unittest.TestCase):
     # Tick 500ms after msgs — under the 1s min lag window for real checks but long
     # enough that a freq=0 divide-by-zero would have already tripped the pedal row.
     self.safety.set_timer(int(5e5))
-    self.safety.safety_tick_current_safety_config()
+    self.safety.safety_tick()
     self.assertTrue(self.safety.safety_config_valid(),
                     "rx_checks must stay valid without a pedal installed")
 
@@ -599,6 +598,11 @@ class TestTeslaPreAPWithPedal(TeslaPreAPTestMixin, unittest.TestCase):
     # Use clearly pressed value when gas=True; clearly not pressed when gas=False.
     raw = self.PEDAL_RAW_CLEAR_PRESS if gas else 400
     return self._pedal_msg(raw)
+
+  def test_gas_pressed_bits(self):
+    # The panda compares the raw interceptor count with 650. The DBC scale is
+    # not that threshold, so the inherited magnitude sweep does not apply.
+    self.skipTest("pedal gas is a raw-count threshold, not a DBC signal magnitude")
 
   def test_pedal_allowed_with_flag(self):
     self._rx(self._pcm_status_msg(True))

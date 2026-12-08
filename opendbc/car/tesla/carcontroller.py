@@ -32,7 +32,7 @@ class CarController(CarControllerBase, CoopSteeringCarController):
     if is_preap_platform(self.CP):
       self.frame += 1
       return CC.actuators, []
-    CoopSteeringCarController.update(self, self.CP_SP)
+    CoopSteeringCarController.update_coop_steering(self, self.CP_SP)
     actuators = CC.actuators
     can_sends = []
 

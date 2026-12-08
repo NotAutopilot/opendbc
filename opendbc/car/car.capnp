@@ -207,21 +207,22 @@ struct CarState {
   handsOnLevel @62 :UInt8;         # steering-wheel hands-on classification on cars that report a discrete level
   pedalMaxRegen @63 :Bool;  # regen near limit and sustained decel demand is not being delivered
   pedalLongActive @64 :Bool;  # Pre-AP pedal firmware has accepted longitudinal authority
-  teslaCCEngaged @65 :Bool;     # NAP: rising edge of stock Tesla CC engaging (no-pedal mode)
-  teslaCCDisengaged @66 :Bool;  # NAP: falling edge of stock Tesla CC
-  teslaCCNotArmed @67 :Bool;    # NAP: lateral engaged but DI_cruiseState != STANDBY/ENABLED
-  pedalAuthorityRequested @68 :Bool;  # NAP: pedal command authority is currently requested
-  pedalAuthorityState @69 :UInt8;  # NAP: PedalAuthorityState numeric value
-  pedalAuthorityAction @70 :UInt8;  # NAP: most recent PedalCommandAction numeric value
-  pedalCommandCounter @71 :UInt8;  # NAP: counter from the most recently transmitted pedal command
-  pedalFeedbackState @72 :UInt8;  # NAP: Comma Pedal firmware state
-  pedalFeedbackCounter @73 :UInt8;  # NAP: Comma Pedal feedback counter
-  pedalFirstEnabledMonoTime @74 :UInt64;  # NAP: monotonic timestamp of first enabled command for this request
-  vdasLimitedAccel @75 :Float32;  # NAP: jerk-limited VDAS acceleration command
-  pedalCommandDi @76 :Float32;  # NAP: controller DI-domain command/seed; RESET wire frames carry zero
-  pedalAuthorityFailed @77 :Bool;  # NAP: bounded pedal authority acquisition failed
+  teslaCCEngaged @65 :Bool;     # rising edge of stock Tesla CC engaging (no-pedal mode)
+  teslaCCDisengaged @66 :Bool;  # falling edge of stock Tesla CC
+  teslaCCNotArmed @67 :Bool;    # lateral engaged but DI_cruiseState != STANDBY/ENABLED
+  pedalAuthorityRequested @68 :Bool;  # pedal command authority is currently requested
+  pedalAuthorityState @69 :UInt8;  # PedalAuthorityState numeric value
+  pedalAuthorityAction @70 :UInt8;  # most recent PedalCommandAction numeric value
+  pedalCommandCounter @71 :UInt8;  # counter from the most recently transmitted pedal command
+  pedalFeedbackState @72 :UInt8;  # Comma Pedal firmware state
+  pedalFeedbackCounter @73 :UInt8;  # Comma Pedal feedback counter
+  pedalFirstEnabledMonoTime @74 :UInt64;  # monotonic timestamp of first enabled command for this request
+  vdasLimitedAccel @75 :Float32;  # jerk-limited VDAS acceleration command
+  pedalCommandDi @76 :Float32;  # controller DI-domain command/seed; RESET wire frames carry zero
+  pedalAuthorityFailed @77 :Bool;  # bounded pedal authority acquisition failed
   enableLongControl @78 :Bool;  # Pre-AP: FSM longitudinal intent; survives gas override
-  napStalkFollowDistance @79 :UInt8;  # NAP: physical STW DTR; 0=unavailable/SNA, 1..7
+  napStalkFollowDistance @79 :UInt8;  # physical STW DTR; 0=unavailable/SNA, 1..7
+  carNotReady @80 :Bool;  # car is transiently refusing engagement, used to prevent a fault if engaged
 
   # cruise state
   cruiseState @10 :CruiseState;
@@ -485,7 +486,6 @@ struct CarParams {
   notCar @66 :Bool;  # flag for non-car robotics platforms
 
   pcmCruise @3 :Bool;        # is openpilot's state tied to the PCM's cruise state?
-  enableBsm @56 :Bool;       # blind spot monitoring
   flags @64 :UInt32;         # flags for car specific quirks
   alphaLongitudinalAvailable @71 :Bool;
 
@@ -500,20 +500,17 @@ struct CarParams {
   autoResumeSng @69 :Bool;               # describes whether car can resume from a stop automatically
 
   # things about the car in the manual
-  mass @17 :Float32;            # [kg] curb weight: all fluids no cargo
   wheelbase @18 :Float32;       # [m] distance from rear axle to front axle
   centerToFront @19 :Float32;   # [m] distance from center of mass to front axle
   steerRatio @20 :Float32;      # [] ratio of steering wheel angle to front wheel angle
-  steerRatioRear @21 :Float32;  # [] ratio of steering wheel angle to rear wheel angle (usually 0)
 
-  # things we can derive
-  rotationalInertia @22 :Float32;    # [kg*m2] body rotational inertia
+  # mass-normalized vehicle dynamics parameters
+  rotationalInertiaPerMass @22 :Float32;  # [m^2] rotational inertia per unit mass
   tireStiffnessFactor @72 :Float32;  # scaling factor used in calculating tireStiffness[Front,Rear]
-  tireStiffnessFront @23 :Float32;   # [N/rad] front tire coeff of stiff
-  tireStiffnessRear @24 :Float32;    # [N/rad] rear tire coeff of stiff
+  tireStiffnessFrontPerMass @23 :Float32;  # [N/(rad*kg)] front tire stiffness per unit mass
+  tireStiffnessRearPerMass @24 :Float32;   # [N/(rad*kg)] rear tire stiffness per unit mass
 
   longitudinalTuning @25 :LongitudinalPIDTuning;
-  lateralParams @48 :LateralParams;
   lateralTuning :union {
     pid @26 :LateralPIDTuning;
     indiDEPRECATED @27 :LateralINDITuningDEPRECATED;
@@ -538,7 +535,7 @@ struct CarParams {
 
   radarDelay @74 :Float32;
   fingerprintSource @49: FingerprintSource;
-  networkLocation @50 :NetworkLocation;  # Where Panda/C2 is integrated into the car's CAN network
+  networkLocation @50 :NetworkLocation;     # where our hardware is integrated into the car's CAN network
 
   wheelSpeedFactor @63 :Float32; # Multiplier on wheels speeds to computer actual speeds
 
@@ -584,8 +581,6 @@ struct CarParams {
   }
 
   struct LongitudinalPIDTuning {
-    kpBP @0 :List(Float32);
-    kpV @1 :List(Float32);
     kiBP @2 :List(Float32);
     kiV @3 :List(Float32);
 
@@ -593,6 +588,8 @@ struct CarParams {
       kf @6 :Float32;
       deadzoneBP @4 :List(Float32);
       deadzoneV @5 :List(Float32);
+      kpBP @0 :List(Float32);
+      kpV @1 :List(Float32);
     }
   }
 
@@ -665,6 +662,10 @@ struct CarParams {
     rivian @33;
     volkswagenMeb @34;
     teslaPreap @35;
+    volvo @36;
+    bmw @37;
+    mg @38;
+    byd @39;
   }
 
   enum SteerControlType {
@@ -739,6 +740,9 @@ struct CarParams {
   }
 
   deprecated :group {
+    mass @17 :Float32;
+    steerRatioRear @21 :Float32;
+    lateralParams @48 :LateralParams;
     enableGasInterceptor @2 :Bool;
     enableCamera @4 :Bool;
     enableApgs @6 :Bool;
@@ -764,6 +768,7 @@ struct CarParams {
     stoppingControl @31 :Bool; # Does the car allow full control even at lows speeds when stopping
     radarTimeStep @45: Float32 = 0.05;  # time delta between radar updates, 20Hz is very standard
     enableDsu @5 :Bool;        # driving support unit
+    enableBsm @56 :Bool;       # blind spot monitoring
     vEgoStarting @59 :Float32; # Speed at which the car goes into starting state
     startAccel @32 :Float32; # Required acceleration to get car moving
     startingState @70 :Bool; # Does this car make use of special starting state
