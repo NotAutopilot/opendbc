@@ -1,8 +1,11 @@
 import struct
-import crcmod
 from ctypes import create_string_buffer
+from opendbc.car.crc import CRC8J1850, mk_crc8_fun
 from opendbc.car.tesla.teslacan_legacy import TeslaCANRaven
 from opendbc.car.tesla.values import CANBUS
+
+# STW_ACTN_RQ CRC-8: poly 0x1D, init 0x00, xor 0xFF. Not the byte-sum checksum.
+_stw_crc = mk_crc8_fun(CRC8J1850, init_crc=0x00, xor_out=0xFF)
 
 # Comma Pedal protocol constants
 PEDAL_M1 = 0.050796813    # Primary scaling factor
@@ -46,8 +49,6 @@ class TeslaCANPreAP(TeslaCANRaven):
     self.pedal_can_bus = 2
     # Pedal firmware watchdog requires consecutive counter values
     self.pedal_idx = 0
-    # STW_ACTN_RQ uses CRC-8 (poly 0x1D), not the byte-sum checksum
-    self.stw_crc = crcmod.mkCrcFun(0x11d, initCrc=0x00, rev=False, xorOut=0xff)
 
   @staticmethod
   def pedal_checksum(msg_id, dat):
@@ -116,7 +117,7 @@ class TeslaCANPreAP(TeslaCANRaven):
       values.update(_STW_DEFAULTS)
 
     data = self.packers[CANBUS.party].make_can_msg("STW_ACTN_RQ", bus, values)[1]
-    values["CRC_STW_ACTN_RQ"] = self.stw_crc(data[:7])
+    values["CRC_STW_ACTN_RQ"] = _stw_crc(data[:7])
     return self.packers[CANBUS.party].make_can_msg("STW_ACTN_RQ", bus, values)
 
   def create_body_controls_message(self, turn, hazard, bus, counter):

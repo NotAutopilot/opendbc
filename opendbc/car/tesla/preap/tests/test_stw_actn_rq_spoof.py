@@ -80,3 +80,8 @@ class TestSTWSpoofByteLayout:
   def test_wiper_switch_in_defaults(self):
     # Regression guard: WprSw6Posn must stay in the preserve list.
     assert "WprSw6Posn" in _STW_DEFAULTS
+
+  def test_stw_crc8(self):
+    # Poly 0x1D, init 0x00, xor 0xFF over the first 7 bytes. Byte 7 is the CRC.
+    assert _spoof(CruiseButtons.SET_ACCEL)[7] == 0xF0
+    assert _spoof(CruiseButtons.CANCEL)[7] == 0x14
