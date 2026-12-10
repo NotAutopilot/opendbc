@@ -40,6 +40,8 @@ class NAPParamKeys:
 
   # Advanced
   FORCE_PRE_AP = "NAPForcePreAP"
+  # Set only after Enable NAP training is accepted on the device.
+  ENABLED = "NAPEnabled"
 
 
 # Default values matching params_keys.h declarations
@@ -65,4 +67,5 @@ DEFAULTS = {
   NAPParamKeys.IBOOSTER_ENABLED: False,
   NAPParamKeys.BRAKE_FACTOR: 1.0,
   NAPParamKeys.FORCE_PRE_AP: False,
+  NAPParamKeys.ENABLED: False,
 }
