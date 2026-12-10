@@ -50,7 +50,7 @@ PLATFORM_TO_CAR = {
 class TestTeslaFingerprint(unittest.TestCase):
   def test_fw_platform_code(self):
     # Every EPS FW must parse and its platform letter must match the car it's filed under.
-    # Pre-AP is locked at the card/NAPForcePreAP boundary, not FW.
+    # Pre-AP is identified by CAN fingerprint, not FW.
     for car_model, ecus in FW_VERSIONS.items():
       if car_model == CAR.TESLA_MODEL_S_PREAP:
         continue
