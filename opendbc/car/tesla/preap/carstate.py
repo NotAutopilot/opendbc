@@ -6,16 +6,8 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD
-from opendbc.car.tesla.preap.nap_params import NAPParamKeys
 from opendbc.car.tesla.preap.nap_conf import nap_conf, PEDAL_DI_PRESSED
 from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
-
-
-try:
-  from openpilot.common.params import Params as _NAPParams
-  _nap_params = _NAPParams()
-except ImportError:
-  _nap_params = None
 
 # Pre-AP door signal names from GTW_carState
 _DOORS = ("DOOR_STATE_FL", "DOOR_STATE_FR", "DOOR_STATE_RL", "DOOR_STATE_RR", "DOOR_STATE_FrontTrunk", "BOOT_STATE")
@@ -147,16 +139,9 @@ def update_preap(cs, can_parsers):
   cs.cruise_buttons = int(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"])
   cs.msg_stw_actn_req = copy.copy(cp_chassis.vl["STW_ACTN_RQ"])
 
-  # Follow distance dial. Persist on change only; always publish the live wheel.
-  dtr_ts = cp_chassis.ts_nanos.get("STW_ACTN_RQ", {}).get("DTR_Dist_Rq", 0)
-  if dtr_ts == 0:
-    ret.napStalkFollowDistance = 0
-  else:
-    stalk_follow = nap_stalk_follow_distance(int(cp_chassis.vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]))
-    ret.napStalkFollowDistance = stalk_follow
-    if _nap_params is not None and stalk_follow and stalk_follow != cs.prev_stalk_follow:
-      _nap_params.put(NAPParamKeys.FOLLOW_DISTANCE, stalk_follow)
-      cs.prev_stalk_follow = stalk_follow
+  # Report the physical dial for diagnostics; personality sets the following gap.
+  if cp_chassis.ts_nanos.get("STW_ACTN_RQ", {}).get("DTR_Dist_Rq", 0):
+    ret.napStalkFollowDistance = nap_stalk_follow_distance(int(cp_chassis.vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]))
 
   curr_time_ms = _current_time_millis()
   use_pedal = nap_conf.use_pedal
