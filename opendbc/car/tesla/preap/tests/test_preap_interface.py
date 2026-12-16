@@ -42,7 +42,7 @@ def test_hands_on_pause_packs_legacy_level_two_without_level_bits():
   params.put_bool("TeslaPreapHandsOnPause", False, block=True)
 
 
-def test_hands_on_pause_packs_level_one_and_three():
+def test_hands_on_pause_retires_level_one_and_preserves_three():
   from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
 
   params = Params()
@@ -51,8 +51,8 @@ def test_hands_on_pause_packs_level_one_and_three():
   ret = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
   safety_param = int(ret.safetyConfigs[0].safetyParam)
   assert safety_param & 8
-  assert ((safety_param >> 8) & 3) == 1
-  assert get_hands_on_disengage_level(safety_param) == 1
+  assert ((safety_param >> 8) & 3) == 0
+  assert get_hands_on_disengage_level(safety_param) == 2
 
   params.put("TeslaPreapHandsOnLevel", 3, block=True)
   ret = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)

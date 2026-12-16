@@ -25,7 +25,8 @@ def test_parse_persisted_level():
   assert parse_hands_on_level_param(0) == 2
   assert parse_hands_on_level_param(4) == 2
   assert parse_hands_on_level_param("foo") == 2
-  assert parse_hands_on_level_param("1") == 1
+  assert parse_hands_on_level_param("1") == 2
+  assert parse_hands_on_level_param(b"1") == 2
   assert parse_hands_on_level_param(2) == 2
   assert parse_hands_on_level_param(b"3") == 3
 
