@@ -8,6 +8,7 @@ from opendbc.car import CanData, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.preap.nap_conf import nap_conf
+from opendbc.car.tesla.preap.sp.platform import PREAP_FLAG_COOPERATIVE_STEERING
 from opendbc.car.tesla.values import CruiseButtons
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
@@ -20,7 +21,7 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     self.packer = CANPacker("tesla_preap")
     self._millis = 1000
 
-  def _make_interface(self, *, pedal=False):
+  def _make_interface(self, *, pedal=False, cooperative=False):
     self.enterContext(patch.object(type(nap_conf), "use_pedal", new_callable=PropertyMock, return_value=pedal))
     if pedal:
       self.enterContext(patch.object(type(nap_conf), "pedal_factor", new_callable=PropertyMock, return_value=1.0))
@@ -29,6 +30,8 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
                                  {i: {} for i in range(8)},
                                  [],
                                  alpha_long=False, is_release=False, docs=False)
+    if cooperative:
+      CP.safetyConfigs[0].safetyParam |= PREAP_FLAG_COOPERATIVE_STEERING
     return CarInterface(CP)
 
   def _frames(self, messages, t=1, bus=0):
@@ -72,6 +75,53 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
   def _double_pull(self, CI, extra=LATCHED):
     self._second_pull(CI, extra)
     return self._update(CI, extra)
+
+  def test_cooperative_takeover_cancels_pending_and_active_pedal_gestures(self):
+    ci = self._make_interface(pedal=True, cooperative=True)
+    ci.CS.engagement.enableDoublePull = True
+    ci.CS.engagement.double_pull_window_ms = 400
+
+    def tick(stalk=CruiseButtons.IDLE, *, torque=0.0, rate=0.0):
+      self._millis += 50
+      messages = self._chassis(LATCHED, stalk=stalk)
+      counter = (self._millis // 50) % 16
+      for name, values in messages:
+        if name == "EPAS_sysStatus":
+          values.update(EPAS_torsionBarTorque=torque, EPAS_sysStatusCounter=counter)
+        elif name == "STW_ANGLHP_STAT":
+          values.update(StW_AnglHP_Spd=rate, MC_STW_ANGLHP_STAT=counter)
+      return ci.update(self._frames(messages, t=self._millis * 1_000_000))[0]
+
+    def pair():
+      tick()
+      tick(CruiseButtons.MAIN)
+      tick()
+      state = tick(CruiseButtons.MAIN)
+      self.assertTrue(state.cruiseState.enabled)
+      self.assertFalse(state.enableLongControl)
+
+    tick()
+    tick(CruiseButtons.RES_ACCEL)
+    pair()
+    resumed = tick(torque=1.2)
+    self.assertTrue(resumed.enableLongControl)
+    self.assertAlmostEqual(resumed.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+    self.assertFalse(tick(torque=3.0).enableLongControl)
+    self.assertFalse(tick().cruiseState.enabled)
+
+    pair()
+    self.assertTrue(tick(CruiseButtons.MAIN, torque=-3.0).steeringDisengage)
+    for _ in range(11):
+      self.assertFalse(tick(CruiseButtons.MAIN).enableLongControl)
+    self.assertFalse(tick().enableLongControl)
+
+    pair()
+    for _ in range(9):
+      self.assertFalse(tick(CruiseButtons.MAIN).enableLongControl)
+    held = tick(CruiseButtons.MAIN)
+    self.assertTrue(held.enableLongControl)
+    self.assertAlmostEqual(held.cruiseState.speed, 72 * CV.KPH_TO_MS, places=5)
+    self.assertTrue(tick(rate=40).enableLongControl)
 
   def test_pedal_max_publishes_on_detent_release_and_brake(self):
     CI = self._make_interface(pedal=True)
