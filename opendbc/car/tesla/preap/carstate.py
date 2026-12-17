@@ -3,9 +3,11 @@ import math
 import time
 
 from opendbc.can import CANParser
+from opendbc.can.parser import MAX_BAD_COUNTER
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD
+from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, CruiseButtons
+from opendbc.car.tesla.preap.engagement import PEDAL_STALK_MAX_GAP_MS
 from opendbc.car.tesla.preap.nap_conf import nap_conf, PEDAL_DI_PRESSED
 from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
 
@@ -14,6 +16,13 @@ _DOORS = ("DOOR_STATE_FL", "DOOR_STATE_FR", "DOOR_STATE_RL", "DOOR_STATE_RR", "D
 _SDM1_MAX_AGE_S = 1.0  # SDM1 is 10 Hz; unseen/stale is unknown/unlatched.
 _DTR_SNA = 255
 _DTR_STEP = 33
+_PEDAL_MAX_GAP_NS = PEDAL_STALK_MAX_GAP_MS * 1_000_000
+_PEDAL_INPUTS = (
+  ("STW_ACTN_RQ", "SpdCtrlLvr_Stat"),
+  ("ESP_B", "ESP_vehicleSpeed"),
+  ("DI_torque2", "DI_brakePedal"),
+  ("BrakeMessage", "driverBrakeStatus"),
+)
 
 
 def nap_stalk_follow_distance(dtr_dist: int) -> int:
@@ -43,6 +52,62 @@ def _sdm1_seatbelt_unlatched(cp_chassis):
 
 def _current_time_millis():
   return int(round(time.time() * 1000))
+
+
+def _pedal_can_usable(can_parsers) -> bool:
+  # CarInterface reads can_valid after this update. Reading it here as well
+  # would advance the parser's invalid-frame counter twice.
+  for cp in can_parsers.values():
+    if cp.bus_timeout:
+      return False
+    for state in cp.message_states.values():
+      if state.counter_fail >= MAX_BAD_COUNTER or not state.valid(cp._last_update_nanos, False):
+        return False
+  return True
+
+
+def _coalesced_main_rise(cs, cp: CANParser) -> bool:
+  # Multiple lever frames cannot authorize engagement, but a fresh pull
+  # still requests lateral-only even if its release is in the same batch.
+  buttons = cp.vl_all["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]
+  if len(buttons) < 2:
+    return False
+  previous = cs.prev_cruise_buttons
+  timestamps = cp.ts_nanos_all["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]
+  for button, sample_ns in zip(buttons, timestamps, strict=True):
+    if cs._pedal_update_ns < sample_ns <= cp._last_update_nanos:
+      if button == CruiseButtons.MAIN and previous != CruiseButtons.MAIN:
+        return True
+      previous = button
+  return False
+
+
+def _pedal_samples_fresh(cs, cp: CANParser) -> bool:
+  now = cp._last_update_nanos
+  last_update = cs._pedal_update_ns
+  cs._pedal_update_ns = max(last_update, now)
+
+  # CANParser learns timeouts after startup. Bound each source independently
+  # even on cached lever updates, and reject a gap on the first frame back.
+  fresh = now >= last_update
+  for message, signal in _PEDAL_INPUTS:
+    previous = cs._pedal_sample_ns.get(message, 0)
+    for sample in cp.ts_nanos_all[message][signal]:
+      if sample <= last_update or sample > now or (previous and not 0 <= sample - previous <= _PEDAL_MAX_GAP_NS):
+        fresh = False
+      previous = max(previous, sample)
+    cs._pedal_sample_ns[message] = previous
+    # A reversed sample stays in the parser's cache until replaced.
+    if not previous or cp.ts_nanos[message][signal] != previous or not 0 <= now - previous <= _PEDAL_MAX_GAP_NS:
+      fresh = False
+
+  return (
+    # A batch containing multiple lever frames can hide a release.
+    fresh and len(cp.ts_nanos_all["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]) <= 1
+    # On 0x155, byte 7 bits 0..1 must be 3, not the DBC's min/max.
+    and cp.vl["ESP_B"]["ESP_vehicleSpeedQF"] == 3
+    and all(qf == 3 for qf in cp.vl_all["ESP_B"]["ESP_vehicleSpeedQF"])
+  )
 
 
 def update_preap(cs, can_parsers):
@@ -88,7 +153,8 @@ def update_preap(cs, can_parsers):
     "EAC_ERROR_HIGH_ANGLE_REQ", "EAC_ERROR_HIGH_ANGLE_RATE_REQ",
     "EAC_ERROR_HIGH_ANGLE_SAFETY", "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY",
   )
-  ret.steeringDisengage = cs.hands_on_level >= _hands_on_disengage_level(cs) or epas_rejecting
+  hands_threshold = _hands_on_disengage_level(cs)
+  ret.steeringDisengage = cs.hands_on_level >= hands_threshold or epas_rejecting
   cs.engagement.handle_steering_disengage(ret.steeringDisengage)
 
   # Cruise state
@@ -106,11 +172,6 @@ def update_preap(cs, can_parsers):
     ret.vEgoCluster = digital_speed * CV.KPH_TO_MS
   elif speed_units == "MPH":
     ret.vEgoCluster = digital_speed * CV.MPH_TO_MS
-
-  if cs.enableLongControl and nap_conf.use_pedal:
-    ret.cruiseState.speed = cs.pedal_speed_kph * CV.KPH_TO_MS
-  elif speed_units is not None:
-    ret.cruiseState.speed = max(ret.vEgoCluster, 1e-3)
 
   ret.cruiseState.standstill = False
   ret.standstill = cruise_state == "STANDSTILL"
@@ -150,10 +211,48 @@ def update_preap(cs, can_parsers):
   pedal_long_allowed = use_pedal and pedal_transform_valid
   long_control_allowed = (not use_pedal) or pedal_transform_valid
 
+  button = cs.cruise_buttons
+  brake = cs.real_brake_pressed
+  button_time_ms = curr_time_ms
+  stalk_sample_ns = None
+  pedal_input_valid = True
+  if use_pedal:
+    button_time_ms = cp_chassis._last_update_nanos // 1_000_000
+    stalk_sample_ns = cp_chassis.ts_nanos["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]
+    cs._coalesced_main = _coalesced_main_rise(cs, cp_chassis)
+    fresh = _pedal_samples_fresh(cs, cp_chassis)
+
+    # A later safe level in the same CAN batch must not hide an interruption.
+    batch = cp_chassis.vl_all
+    epas = batch["EPAS_sysStatus"]
+    cs._batch_hands_on = any(level >= hands_threshold for level in epas["EPAS_handsOnLevel"])
+    if CruiseButtons.CANCEL in batch["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]:
+      button = CruiseButtons.CANCEL
+    brake = brake or 1 in batch["DI_torque2"]["DI_brakePedal"] or 2 in batch["BrakeMessage"]["driverBrakeStatus"]
+    hard_fault = (
+      not pedal_transform_valid or not _pedal_can_usable(can_parsers)
+      or ret.accFaulted or 5 in batch["DI_state"]["DI_cruiseState"]
+      or ret.steerFaultPermanent or epas_rejecting or 3 in epas["EPAS_eacStatus"]
+      or any(status == 0 and error in (6, 7, 8, 9) for status, error in zip(epas["EPAS_eacStatus"], epas["EPAS_eacErrorCode"], strict=True))
+    )
+    left_drive = ret.gearShifter != structs.CarState.GearShifter.drive or any(gear != 4 for gear in batch["DI_torque2"]["DI_gear"])
+    if hard_fault or left_drive:
+      cs.engagement.reset_pedal_speed()
+
+    pedal_input_valid = (
+      not hard_fault and not left_drive and fresh
+      and not ret.seatbeltUnlatched and not ret.steeringDisengage
+      and eac_status in ("EAC_INHIBITED", "EAC_AVAILABLE", "EAC_ACTIVE") and speed_units is not None
+      and not any(cp_chassis.vl["GTW_carState"][door] or any(batch["GTW_carState"][door]) for door in _DOORS)
+      and all(status == 1 for status in batch["SDM1"]["SDM_bcklDrivStatus"])
+      and not cs._batch_hands_on
+    )
+
   button_events = cs.engagement.process_buttons(
-    cs.cruise_buttons, cs.prev_cruise_buttons, curr_time_ms,
+    button, cs.prev_cruise_buttons, button_time_ms,
     ret.vEgo, cs.speed_units, use_pedal, pedal_long_allowed,
-    long_control_allowed, cs.real_brake_pressed, cs.di_cruise_state)
+    long_control_allowed, brake, cs.di_cruise_state,
+    pedal_input_valid=pedal_input_valid, stalk_sample_ns=stalk_sample_ns)
   # Suppress brakePressed so generic brake-disengage path doesn't kill lateral
   ret.brakePressed = False
   ret.buttonEvents = button_events
@@ -165,6 +264,12 @@ def update_preap(cs, can_parsers):
 
   can_engage = cs.engagement.check_can_engage(ret.doorOpen, ret.gearShifter, ret.seatbeltUnlatched)
   ret.cruiseState.enabled = cs.engagement.cruiseEnabled and can_engage
+  if use_pedal:
+    speed = cs.engagement.pedal_speed_kph * CV.KPH_TO_MS if cs.engagement.target_speed_initialized else -1.0
+    ret.cruiseState.speed = speed
+    ret.cruiseState.speedCluster = speed
+  elif speed_units is not None:
+    ret.cruiseState.speed = max(ret.vEgoCluster, 1e-3)
 
   # Bridge engagement state for carcontroller
   cs.cruiseEnabled = cs.engagement.cruiseEnabled
@@ -183,7 +288,7 @@ def update_preap(cs, can_parsers):
   cs.pedal_interceptor_value = cs.pedal.interceptor_value
   cs.pedal_timeout = cs.pedal.timeout
 
-  if nap_conf.use_pedal:
+  if use_pedal:
     ret.gasPressed = cs.pedal.gas_pressed
 
   cs.das_control = None
@@ -195,13 +300,13 @@ def update_preap(cs, can_parsers):
   ret.teslaCCEngaged = cs.pccEvent == "teslaCCEngaged"
   ret.teslaCCDisengaged = cs.pccEvent == "teslaCCDisengaged"
   ret.teslaCCNotArmed = (
-    not nap_conf.use_pedal
+    not use_pedal
     and cs.cruiseEnabled
     and cs.enableLongControl
     and cs.di_cruise_state not in ("STANDBY", "ENABLED")
   )
   ret.enableLongControl = bool(cs.engagement.enableLongControl)
-  ret.pedalLongActive = bool(getattr(cs, 'pedal_authority_active', False)) and nap_conf.use_pedal
+  ret.pedalLongActive = bool(getattr(cs, 'pedal_authority_active', False)) and use_pedal
   ret.pedalAuthorityRequested = bool(getattr(cs, 'pedal_authority_requested', False))
   ret.pedalAuthorityState = int(getattr(cs, 'pedal_authority_state', 0)) & 0xFF
   ret.pedalAuthorityAction = int(getattr(cs, 'pedal_authority_action', 0)) & 0xFF

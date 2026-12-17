@@ -6,11 +6,13 @@ from unittest.mock import PropertyMock, patch
 from opendbc.can import CANPacker
 from opendbc.car import CanData, structs
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.values import CruiseButtons
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 ForceDisable = structs.CarStateSP.PreapLateralIntent.forceDisable
+LATCHED = (("SDM1", {"SDM_bcklDrivStatus": 1}),)
 
 
 class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
@@ -18,7 +20,10 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     self.packer = CANPacker("tesla_preap")
     self._millis = 1000
 
-  def _make_interface(self):
+  def _make_interface(self, *, pedal=False):
+    self.enterContext(patch.object(type(nap_conf), "use_pedal", new_callable=PropertyMock, return_value=pedal))
+    if pedal:
+      self.enterContext(patch.object(type(nap_conf), "pedal_factor", new_callable=PropertyMock, return_value=1.0))
     CarInterface = interfaces["TESLA_MODEL_S_PREAP"]
     CP = CarInterface.get_params("TESLA_MODEL_S_PREAP",
                                  {i: {} for i in range(8)},
@@ -35,9 +40,9 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
 
   def _chassis(self, extra, stalk=CruiseButtons.IDLE, gear=4, hands=0):
     messages = [
-      ("ESP_B", {}),
-      ("BrakeMessage", {}),
-      ("DI_state", {}),
+      ("ESP_B", {"ESP_vehicleSpeed": 72, "ESP_vehicleSpeedQF": 3}),
+      ("BrakeMessage", {"driverBrakeStatus": 1}),
+      ("DI_state", {"DI_speedUnits": 1}),
       ("DI_torque2", {"DI_gear": gear}),
       ("DI_torque1", {}),
       ("GTW_carState", {}),
@@ -52,20 +57,249 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     messages.extend(extra)
     return messages
 
-  def _update(self, CI, extra, stalk=CruiseButtons.IDLE, gear=4, hands=0, t=1, bus=0):
-    CS, CS_SP = CI.update(self._frames(self._chassis(extra, stalk=stalk, gear=gear, hands=hands), t=t, bus=bus))
-    return CS, CS_SP
-
-  def _double_pull(self, CI, extra, gear=4):
-    def now():
+  def _update(self, CI, extra=LATCHED, stalk=CruiseButtons.IDLE, gear=4, hands=0, t=None, bus=0):
+    if t is None:
       self._millis += 50
-      return self._millis
+      t = self._millis * 1_000_000
+    return CI.update(self._frames(self._chassis(extra, stalk=stalk, gear=gear, hands=hands), t=t, bus=bus))
 
-    with patch("opendbc.car.tesla.preap.carstate._current_time_millis", side_effect=now):
-      self._update(CI, extra, stalk=CruiseButtons.IDLE, gear=gear)
-      self._update(CI, extra, stalk=CruiseButtons.MAIN, gear=gear)
-      self._update(CI, extra, stalk=CruiseButtons.IDLE, gear=gear)
-      return self._update(CI, extra, stalk=CruiseButtons.MAIN, gear=gear)
+  def _second_pull(self, CI, extra=LATCHED):
+    self._update(CI, extra)
+    self._update(CI, extra, stalk=CruiseButtons.MAIN)
+    self._update(CI, extra)
+    return self._update(CI, extra, stalk=CruiseButtons.MAIN)
+
+  def _double_pull(self, CI, extra=LATCHED):
+    self._second_pull(CI, extra)
+    return self._update(CI, extra)
+
+  def test_pedal_max_publishes_on_detent_release_and_brake(self):
+    CI = self._make_interface(pedal=True)
+    CS, _ = self._update(CI)
+    self.assertEqual(CS.cruiseState.speed, -1.0)
+    self.assertEqual(CS.cruiseState.speedCluster, -1.0)
+
+    CS, _ = self._update(CI, stalk=CruiseButtons.RES_ACCEL)
+    self.assertFalse(CS.cruiseState.enabled)
+    self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+    self.assertEqual(CS.cruiseState.speedCluster, CS.cruiseState.speed)
+    CS, _ = self._second_pull(CI)
+    self.assertTrue(CS.cruiseState.enabled)
+    self.assertFalse(CS.enableLongControl)
+    self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+
+    CS, intent = self._update(CI)
+    self.assertTrue(CS.enableLongControl)
+    self.assertFalse(CS.pedalLongActive)  # Request, not feedback-confirmed authority.
+    self.assertEqual(intent.preapLongitudinalIntent, structs.CarStateSP.PreapLongitudinalIntent.enable)
+    self.assertAlmostEqual(CS.cruiseState.speedCluster, 73 * CV.KPH_TO_MS, places=5)
+    CS, intent = self._update(CI, [*LATCHED, ("BrakeMessage", {"driverBrakeStatus": 2})])
+    self.assertTrue(CS.brakePressed)
+    self.assertTrue(CS.cruiseState.enabled)
+    self.assertFalse(CS.enableLongControl)
+    self.assertEqual(intent.preapLongitudinalIntent, structs.CarStateSP.PreapLongitudinalIntent.disable)
+    self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+
+  def test_zero_max_survives_cancel_and_unadmitted_hands_until_park(self):
+    CI = self._make_interface(pedal=True)
+    CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
+    self._update(CI, [*LATCHED, ("ESP_B", {"ESP_vehicleSpeed": 0, "ESP_vehicleSpeedQF": 3})], stalk=CruiseButtons.DECEL_SET)
+    CS, _ = self._double_pull(CI)
+    self.assertTrue(CS.enableLongControl)
+    self.assertEqual(CS.cruiseState.speed, 0.0)
+    CS, _ = self._update(CI, stalk=CruiseButtons.CANCEL)
+    self.assertFalse(CS.cruiseState.enabled)
+    CS, _ = self._update(CI, hands=2)
+    self.assertEqual(CS.cruiseState.speedCluster, 0.0)
+    CS, _ = self._update(CI, gear=1)
+    self.assertEqual(CS.cruiseState.speed, -1.0)
+    self.assertEqual(CS.cruiseState.speedCluster, -1.0)
+
+  def test_submillisecond_pull_and_release_resume_saved_max(self):
+    CI = self._make_interface(pedal=True)
+    CI.CS.engagement.double_pull_window_ms = 400
+    self._update(CI, stalk=CruiseButtons.RES_ACCEL, t=750_000_000)
+    self._update(CI, t=800_000_000)
+    # 399.95 ms between pulls and 499.2 ms held. Flooring the endpoints
+    # would reject the pair or replace the saved 73 kph with 72 kph.
+    self._update(CI, stalk=CruiseButtons.MAIN, t=850_950_000)
+    for ms in (950, 1050, 1150):
+      self._update(CI, t=ms * 1_000_000)
+    self._update(CI, stalk=CruiseButtons.MAIN, t=1_250_900_000)
+    for ms in (1350, 1450, 1550, 1650):
+      CS, _ = self._update(CI, stalk=CruiseButtons.MAIN, t=ms * 1_000_000)
+      self.assertFalse(CS.enableLongControl)
+    CS, _ = self._update(CI, t=1_750_100_000)
+    self.assertTrue(CS.enableLongControl)
+    self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+
+  def test_reordered_idle_does_not_repeat_held_deep_detent(self):
+    CI = self._make_interface(pedal=True)
+    self._update(CI, t=950_000_000)
+    CS, _ = self._update(CI, stalk=CruiseButtons.RES_ACCEL_2ND, t=1_000_000_000)
+    self.assertAlmostEqual(CS.cruiseState.speed, 77 * CV.KPH_TO_MS, places=5)
+    self._update(CI, t=990_000_000)
+    CS, _ = self._update(CI, stalk=CruiseButtons.RES_ACCEL_2ND, t=1_050_000_000)
+    self.assertAlmostEqual(CS.cruiseState.speed, 77 * CV.KPH_TO_MS, places=5)
+    self._update(CI, t=1_100_000_000)
+    CS, _ = self._update(CI, stalk=CruiseButtons.RES_ACCEL_2ND, t=1_150_000_000)
+    self.assertAlmostEqual(CS.cruiseState.speed, 82 * CV.KPH_TO_MS, places=5)
+
+  def test_cached_main_cannot_finish_hold(self):
+    CI = self._make_interface(pedal=True)
+    self._update(CI, stalk=CruiseButtons.RES_ACCEL)
+    self._second_pull(CI)
+    for _ in range(8):
+      self._update(CI, stalk=CruiseButtons.MAIN)
+    self._millis += 100
+    CS, _ = CI.update(self._frames([("ESP_B", {"ESP_vehicleSpeed": 54, "ESP_vehicleSpeedQF": 3})], t=self._millis * 1_000_000))
+    self.assertFalse(CS.enableLongControl)
+    self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+    CS, _ = self._update(CI, [*LATCHED, ("ESP_B", {"ESP_vehicleSpeed": 54, "ESP_vehicleSpeedQF": 3})])
+    self.assertTrue(CS.enableLongControl)
+    self.assertAlmostEqual(CS.cruiseState.speed, 54 * CV.KPH_TO_MS, places=5)
+    self.assertEqual(CS.cruiseState.speedCluster, CS.cruiseState.speed)
+
+  def test_interrupted_second_pull_does_not_enable_on_release(self):
+    for interruption in ("host", "hands", "door", "belt", "brake", "quality", "gap", "reversal", "duplicate", "conflated"):
+      with self.subTest(interruption=interruption):
+        CI = self._make_interface(pedal=True)
+        CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
+        self._second_pull(CI)
+        CI.CS.pedal_gesture_blocked = interruption == "host"
+        extra = list(LATCHED)
+        if interruption == "door":
+          extra.append(("GTW_carState", {"DOOR_STATE_FL": 1}))
+        elif interruption == "belt":
+          extra.append(("SDM1", {"SDM_bcklDrivStatus": 0}))
+        elif interruption == "brake":
+          extra.extend([("BrakeMessage", {"driverBrakeStatus": 2}), ("BrakeMessage", {"driverBrakeStatus": 1})])
+        elif interruption == "quality":
+          extra.append(("ESP_B", {"ESP_vehicleSpeedQF": 2}))
+        elif interruption == "conflated":
+          extra.extend([("STW_ACTN_RQ", {"SpdCtrlLvr_Stat": 0}), ("STW_ACTN_RQ", {"SpdCtrlLvr_Stat": 2})])
+        self._millis += {"gap": 151, "reversal": -60, "duplicate": -50}.get(interruption, 0)
+        CS, _ = self._update(CI, extra, stalk=CruiseButtons.MAIN, hands=2 if interruption == "hands" else 0)
+        self.assertFalse(CS.enableLongControl)
+        CI.CS.pedal_gesture_blocked = False
+        CS, _ = self._update(CI)
+        self.assertFalse(CS.enableLongControl)
+        self.assertEqual(CS.cruiseState.speed, -1.0)
+
+  def test_host_no_entry_keeps_lateral_edge_but_requires_two_new_pulls(self):
+    CI = self._make_interface(pedal=True)
+    self._update(CI)
+    CI.CS.pedal_gesture_blocked = True
+    CS, intent = self._update(CI, stalk=CruiseButtons.MAIN)
+    self.assertEqual(intent.preapLateralIntent, structs.CarStateSP.PreapLateralIntent.mainCruiseRequest)
+    self.assertFalse(CS.enableLongControl)
+    self._update(CI)
+    CI.CS.pedal_gesture_blocked = False
+    self._update(CI, stalk=CruiseButtons.MAIN)
+    CS, _ = self._update(CI)
+    self.assertFalse(CS.enableLongControl)
+    self.assertEqual(CS.cruiseState.speed, -1.0)
+    self._update(CI, stalk=CruiseButtons.MAIN)
+    CS, _ = self._update(CI)
+    self.assertTrue(CS.enableLongControl)
+    self.assertEqual(CS.cruiseState.speed, 20.0)
+
+  def test_fresh_lever_cannot_capture_stale_speed(self):
+    CI = self._make_interface(pedal=True)
+    self._second_pull(CI)
+    for elapsed, button in ((100, CruiseButtons.MAIN), (200, CruiseButtons.MAIN), (201, CruiseButtons.IDLE)):
+      messages = [("STW_ACTN_RQ", {"SpdCtrlLvr_Stat": button})]
+      CS, _ = CI.update(self._frames(messages, t=(self._millis + elapsed) * 1_000_000))
+      self.assertFalse(CS.enableLongControl)
+      self.assertEqual(CS.cruiseState.speed, -1.0)
+
+  def test_brake_source_gap_on_release_cancels_second_pull(self):
+    for missing in ("BrakeMessage", "DI_torque2"):
+      with self.subTest(missing=missing):
+        CI = self._make_interface(pedal=True)
+        self._second_pull(CI)
+        messages = [(name, values) for name, values in self._chassis(LATCHED, stalk=CruiseButtons.MAIN) if name != missing]
+        for _ in range(2):
+          self._millis += 100
+          CI.update(self._frames(messages, t=self._millis * 1_000_000))
+        # The missing brake source first returns clear with the release.
+        self._millis += 1
+        CS, _ = self._update(CI, t=self._millis * 1_000_000)
+        self.assertTrue(CS.canValid)
+        self.assertFalse(CS.enableLongControl)
+        self.assertEqual(CS.cruiseState.speed, -1.0)
+        self._update(CI, stalk=CruiseButtons.MAIN)
+        CS, _ = self._update(CI)
+        self.assertFalse(CS.enableLongControl)
+
+  def test_coalesced_main_release_drops_only_long_and_cannot_start_pair(self):
+    CI = self._make_interface(pedal=True)
+    CS, _ = self._double_pull(CI)
+    self.assertTrue(CS.enableLongControl)
+    extra = [*LATCHED, ("STW_ACTN_RQ", {"SpdCtrlLvr_Stat": CruiseButtons.IDLE})]
+    CS, intent = self._update(CI, extra, stalk=CruiseButtons.MAIN)
+    self.assertTrue(CS.cruiseState.enabled)
+    self.assertFalse(CS.enableLongControl)
+    self.assertEqual(CS.cruiseState.speed, 20.0)
+    self.assertEqual(intent.preapLateralIntent, structs.CarStateSP.PreapLateralIntent.none)
+    self.assertEqual(intent.preapLongitudinalIntent, structs.CarStateSP.PreapLongitudinalIntent.disable)
+    self._update(CI, stalk=CruiseButtons.MAIN)
+    CS, _ = self._update(CI)
+    self.assertFalse(CS.enableLongControl)
+
+  def test_coalesced_hands_clear_inhibits_pulls_for_one_second(self):
+    for active in (False, True):
+      with self.subTest(active=active):
+        CI = self._make_interface(pedal=True)
+        CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
+        self._second_pull(CI)
+        if active:
+          self._update(CI)
+        clear_ns = self._millis * 1_000_000 + 50_900_000
+        extra = [*LATCHED, ("EPAS_sysStatus", {"EPAS_handsOnLevel": 0, "EPAS_eacStatus": 1})]
+        CS, _ = self._update(CI, extra, hands=2, t=clear_ns)
+        self.assertTrue(CS.cruiseState.enabled)
+        self.assertEqual(CS.enableLongControl, active)
+        self.assertFalse(CS.steeringDisengage)
+        for ms in range(100, 1000, 100):
+          button = CruiseButtons.MAIN if ms in (100, 300) else CruiseButtons.IDLE
+          CS, _ = self._update(CI, stalk=button, t=clear_ns + ms * 1_000_000)
+          self.assertEqual(CS.enableLongControl, active)
+        # A press 0.8 ms before expiry must not become the first pull.
+        CS, _ = self._update(CI, stalk=CruiseButtons.MAIN, t=clear_ns + 999_200_000)
+        self.assertEqual(CS.enableLongControl, active)
+        CS, _ = self._update(CI, t=clear_ns + 1_050_000_000)
+        self.assertEqual(CS.enableLongControl, active)
+        self.assertEqual(CS.cruiseState.speed, 20.0 if active else -1.0)
+        self._update(CI, stalk=CruiseButtons.MAIN, t=clear_ns + 1_100_000_000)
+        CS, _ = self._update(CI, t=clear_ns + 1_150_000_000)
+        self.assertFalse(CS.enableLongControl)
+        self._update(CI, stalk=CruiseButtons.MAIN, t=clear_ns + 1_200_000_000)
+        CS, _ = self._update(CI, t=clear_ns + 1_250_000_000)
+        self.assertTrue(CS.enableLongControl)
+
+  def test_conflated_cancel_preempts_main(self):
+    CI = self._make_interface(pedal=True)
+    self._double_pull(CI)
+    CS, intent = self._update(CI, [*LATCHED, ("STW_ACTN_RQ", {"SpdCtrlLvr_Stat": CruiseButtons.MAIN})], stalk=CruiseButtons.CANCEL)
+    self.assertFalse(CS.cruiseState.enabled)
+    self.assertFalse(CS.enableLongControl)
+    self.assertEqual(intent.preapLateralIntent, ForceDisable)
+    self.assertEqual(CS.cruiseState.speed, 20.0)
+
+  def test_active_hands_pause_keeps_max_but_epas_fault_revokes_it(self):
+    CI = self._make_interface(pedal=True)
+    CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
+    self._double_pull(CI)
+    CS, _ = self._update(CI, hands=2, stalk=CruiseButtons.RES_ACCEL)
+    self.assertFalse(CS.steeringDisengage)
+    self.assertTrue(CS.enableLongControl)
+    self.assertAlmostEqual(CS.cruiseState.speed, 20.0, places=5)
+    CS, _ = self._update(CI, [*LATCHED, ("EPAS_sysStatus", {"EPAS_eacStatus": 3})])
+    self.assertTrue(CS.steerFaultPermanent)
+    self.assertFalse(CS.enableLongControl)
+    self.assertEqual(CS.cruiseState.speed, -1.0)
+    self.assertEqual(CS.cruiseState.speedCluster, -1.0)
 
   def test_missing_sdm1_is_unlatched_and_does_not_poison_can_valid(self):
     CI = self._make_interface()

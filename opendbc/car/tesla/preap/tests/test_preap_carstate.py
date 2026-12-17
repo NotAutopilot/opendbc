@@ -46,19 +46,18 @@ class TestPreAPCarStateUpdate(unittest.TestCase):
       CI.CS.pedal_authority_active = True
       self.assertTrue(CI.update([])[0].pedalLongActive)
 
-  def test_enable_long_control_publishes_fsm_intent_not_authority(self):
-    CI = self._make_interface()
-    CI.CS.engagement.enableLongControl = True
-    CI.CS.pedal_authority_active = False
-
+  def test_unusable_can_revokes_pedal_request_before_unsetting_speed(self):
     with patch.object(type(nap_conf), "use_pedal", new_callable=PropertyMock, return_value=True):
-      published, _ = CI.update([])
-      self.assertTrue(published.enableLongControl)
-      self.assertFalse(published.pedalLongActive)
-
-      CI.CS.engagement.enableLongControl = False
-      published, _ = CI.update([])
+      CI = self._make_interface()
+      CI.CS.engagement.cruiseEnabled = True
+      CI.CS.engagement.enableLongControl = True
+      CI.CS.engagement.pedal_speed_kph = 72.0
+      CI.CS.engagement.target_speed_initialized = True
+      published, _ = CI.update(self._can_packet("DI_torque2", {"DI_gear": 4}))
+      self.assertFalse(published.canValid)
       self.assertFalse(published.enableLongControl)
+      self.assertEqual(published.cruiseState.speed, -1.0)
+      self.assertEqual(published.cruiseState.speedCluster, -1.0)
 
   def test_hands_on_level_two_disengages(self):
     for hands_on_level, should_disengage in ((1, False), (2, True), (3, True)):
@@ -73,6 +72,7 @@ class TestPreAPCarStateUpdate(unittest.TestCase):
         self.assertEqual(CS.steeringDisengage, should_disengage)
 
   def test_cluster_speed_uses_dash_signal(self):
+    self.enterContext(patch.object(type(nap_conf), "use_pedal", new_callable=PropertyMock, return_value=False))
     digital_speed = 42
     for speed_units, conversion in ((0, CV.MPH_TO_MS), (1, CV.KPH_TO_MS)):
       with self.subTest(speed_units=speed_units):
