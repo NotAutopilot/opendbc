@@ -28,6 +28,21 @@ def test_saved_pedal_and_radar_params_produce_safety_param_3():
   assert not ret.pcmCruise
 
 
+def test_cooperation_ignores_pause_level_and_conflicts_fall_back_to_default():
+  from opendbc.car.tesla.preap.sp.platform import preap_cooperative_steering
+  from openpilot.common.prefix import OpenpilotPrefix
+
+  with OpenpilotPrefix():
+    params = Params()
+    params.put("TeslaPreapHandsOnLevel", 3, block=True)
+    for coop, pause, expected in ((False, False, 0), (True, False, 128), (True, True, 0), (False, True, 8 | (3 << 8))):
+      params.put_bool("TeslaPreapCooperativeSteering", coop, block=True)
+      params.put_bool("TeslaPreapHandsOnPause", pause, block=True)
+      cp = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
+      assert cp.safetyConfigs[0].safetyParam & (128 | 8 | (3 << 8)) == expected
+      assert preap_cooperative_steering(cp) == (coop and not pause)
+
+
 def test_hands_on_pause_packs_legacy_level_two_without_level_bits():
   from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
 

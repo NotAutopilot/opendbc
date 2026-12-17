@@ -45,7 +45,7 @@ def _current_time_millis():
   return int(round(time.time() * 1000))
 
 
-def update_preap(cs, can_parsers):
+def update_preap(cs, can_parsers, *, coop_disengage: bool = False):
   cp_ap_party = can_parsers[Bus.ap_party]
   cp_pt = can_parsers[Bus.pt]
   cp_chassis = can_parsers[Bus.chassis]
@@ -69,9 +69,21 @@ def update_preap(cs, can_parsers):
   epas_status = cp_chassis.vl["EPAS_sysStatus"]
   cs.hands_on_level = epas_status["EPAS_handsOnLevel"]
   ret.steeringAngleDeg = -epas_status["EPAS_internalSAS"]
-  ret.steeringRateDeg = -cp_chassis.vl["STW_ANGLHP_STAT"]["StW_AnglHP_Spd"]
+  steering_rate = cp_chassis.vl["STW_ANGLHP_STAT"]["StW_AnglHP_Spd"]
+  ret.steeringRateDeg = -steering_rate
   ret.steeringTorque = -epas_status["EPAS_torsionBarTorque"]
-  ret.steeringPressed = cs.update_steering_pressed(abs(ret.steeringTorque) > STEER_THRESHOLD, 5)
+  if coop_disengage:
+    # Invalid samples must neither seed nor inherit a lane-change nudge.
+    cs.steering_pressed_cnt = 0
+    ret.steeringPressed = False
+    if not -20.5 < epas_status["EPAS_torsionBarTorque"] < 4094 * 0.01 - 20.5:
+      ret.steeringTorque = 0.0
+    if not -4096 <= steering_rate < 4095.5:
+      ret.steeringRateDeg = 0.0
+    if not -819.200012 <= epas_status["EPAS_internalSAS"] <= 819:
+      ret.steeringAngleDeg = 0.0
+  else:
+    ret.steeringPressed = cs.update_steering_pressed(abs(ret.steeringTorque) > STEER_THRESHOLD, 5)
 
   eac_status = cs.can_defines["EPAS_sysStatus"]["EPAS_eacStatus"].get(int(epas_status["EPAS_eacStatus"]), None)
   ret.steerFaultPermanent = eac_status == "EAC_FAULT"
@@ -88,7 +100,7 @@ def update_preap(cs, can_parsers):
     "EAC_ERROR_HIGH_ANGLE_REQ", "EAC_ERROR_HIGH_ANGLE_RATE_REQ",
     "EAC_ERROR_HIGH_ANGLE_SAFETY", "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY",
   )
-  ret.steeringDisengage = cs.hands_on_level >= _hands_on_disengage_level(cs) or epas_rejecting
+  ret.steeringDisengage = coop_disengage or cs.hands_on_level >= _hands_on_disengage_level(cs) or epas_rejecting
   cs.engagement.handle_steering_disengage(ret.steeringDisengage)
 
   # Cruise state

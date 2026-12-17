@@ -2,6 +2,7 @@
 import unittest
 
 from opendbc.car import scale_rot_inertia_per_mass, scale_tire_stiffness_per_mass
+from opendbc.car.crc import CRC8J1850, mk_crc8_fun
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.tesla.values import CAR, CarControllerParams
 from opendbc.car.structs import CarParams
@@ -17,6 +18,7 @@ PREAP_FLAG_RADAR_BEHIND_NOSECONE = 4
 PREAP_FLAG_HANDS_ON_PAUSE = 8
 PREAP_FLAG_PEDAL_BUS_ZERO = 1 << 5
 PREAP_FLAG_PEDAL_CALIBRATION = 1 << 6
+PREAP_FLAG_COOPERATIVE_STEERING = 1 << 7
 PREAP_HANDS_ON_LEVEL_SHIFT = 8
 
 # Stalk lever positions from tesla_preap.h / tesla_preap.dbc
@@ -950,9 +952,11 @@ class TestTeslaPreAPHandsOnPause(unittest.TestCase):
   def _rx(self, msg):
     return self.safety.safety_rx_hook(msg)
 
-  def _epas(self, hands=0, eac_status=1, eac_error=0):
+  def _epas(self, hands=0, eac_status=1, eac_error=0, torque=0, angle=0, fault=0):
     values = {
-      "EPAS_internalSAS": 0,
+      "EPAS_internalSAS": angle,
+      "EPAS_steeringFault": fault,
+      "EPAS_torsionBarTorque": torque,
       "EPAS_handsOnLevel": hands,
       "EPAS_eacStatus": eac_status,
       "EPAS_eacErrorCode": eac_error,
@@ -974,6 +978,135 @@ class TestTeslaPreAPHandsOnPause(unittest.TestCase):
 
   def _gas_enable(self):
     return self.packer.make_can_msg_safety("GAS_COMMAND", 0, {"GAS_COMMAND": 0, "ENABLE": 1})
+
+  def _wheel(self, rate=0, status=0, counter=0, angle=0):
+    def fix_crc(msg):
+      addr, data, bus = msg
+      crc = mk_crc8_fun(CRC8J1850, xor_out=0xff)(data[:7])
+      return addr, data[:7] + bytes([crc]), bus
+    return self.packer.make_can_msg_safety("STW_ANGLHP_STAT", 0, {
+      "StW_AnglHP_Spd": rate, "StW_AnglHP_Sens_Stat": status, "MC_STW_ANGLHP_STAT": counter, "StW_AnglHP": angle,
+    }, fix_checksum=fix_crc)
+
+  def _start_coop(self, flags=0, rate=0):
+    self._init(PREAP_FLAG_COOPERATIVE_STEERING | PREAP_FLAG_ENABLE_PEDAL | PREAP_FLAG_PEDAL_BUS_ZERO | flags)
+    self.safety.set_timer(0)
+    self._rx(self.packer.make_can_msg_safety("DI_torque2", 0, {"DI_gear": 4}))
+    self._rx(self._wheel(rate))
+    self._rx(self._epas())
+    self._rx(self._stalk())
+
+  def test_coop_stock_set_requires_authority_cancel_always_allowed(self):
+    def tx(lever):
+      return self._tx(self.packer.make_can_msg_safety("STW_ACTN_RQ", 0, {"SpdCtrlLvr_Stat": lever}))
+
+    for loss in ("takeover", "timeout", "brake", "door"):
+      with self.subTest(loss=loss):
+        self._init(PREAP_FLAG_COOPERATIVE_STEERING)
+        self.safety.set_timer(0)
+        self._rx(self.packer.make_can_msg_safety("DI_torque2", 0, {"DI_gear": 4}))
+        self._rx(self._wheel())
+        self._rx(self._epas())
+        self.assertFalse(tx(16))
+        self.assertTrue(tx(STALK_FWD_CANCEL))
+        self._rx(self._stalk())
+        self.assertTrue(tx(16))
+        self.assertFalse(tx(STALK_RWD_ENGAGE))
+        if loss == "takeover":
+          self._rx(self._epas(torque=3))
+          self._rx(self._epas())
+        elif loss == "timeout":
+          self.safety.set_timer(100001)
+        elif loss == "brake":
+          self._rx(self.packer.make_can_msg_safety("DI_torque2", 0, {"DI_gear": 4, "DI_brakePedal": 1}))
+        else:
+          self._rx(self.packer.make_can_msg_safety("GTW_carState", 0, {"DOOR_STATE_FL": 1}))
+        self.assertFalse(tx(16))
+        self.assertTrue(tx(STALK_FWD_CANCEL))
+    self._start_coop()
+    self.assertFalse(tx(16))
+    self.assertTrue(tx(STALK_FWD_CANCEL))
+
+  def test_coop_hard_exit_and_no_held_pull_resume(self):
+    for bad in ({"hands": 2}, {"hands": 3}, {"torque": -3}, {"torque": 3}, {"torque": -20.5},
+                {"torque": 20.44}, {"torque": 20.45}, {"angle": 819.1}, {"fault": 1}, {"eac_status": 3},
+                {"eac_status": 4}, *({"eac_status": 0, "eac_error": code} for code in (3, 6, 7, 8, 9, 11))):
+      with self.subTest(bad=bad):
+        self._start_coop(PREAP_FLAG_HANDS_ON_PAUSE | (3 << PREAP_HANDS_ON_LEVEL_SHIFT))
+        for torque in (-2.99, 2.99):
+          self._rx(self._epas(hands=1, torque=torque))
+          self.assertTrue(self._tx(self._steer()))
+          self.assertTrue(self._tx(self._gas_enable()))
+        self._rx(self._epas(**bad))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(self._tx(self._steer()))
+        self.assertFalse(self._tx(self._gas_enable()))
+        self._rx(self._epas())
+        self._rx(self._stalk())
+        self.assertFalse(self._tx(self._steer()))
+        self._rx(self._idle())
+        self._rx(self._stalk())
+        self.assertTrue(self._tx(self._steer()))
+
+  def test_coop_requires_both_fresh_sources_and_drops_before_late_recovery(self):
+    for late in ("wheel", "epas", "tx"):
+      self._start_coop()
+      self.safety.set_timer(100000)
+      self.assertTrue(self._tx(self._steer()))
+      self.safety.set_timer(100001)
+      if late == "wheel":
+        self._rx(self._wheel(counter=1))
+        self._rx(self._epas())
+      elif late == "epas":
+        self._rx(self._epas())
+        self._rx(self._wheel(counter=1))
+      self.assertFalse(self._tx(self._steer()))
+      self.assertFalse(self._tx(self._gas_enable()))
+      self.assertTrue(self._tx(self._steer(False)))
+
+  def test_coop_expired_feedback_does_not_revive_on_timer_wrap(self):
+    self._start_coop()
+    self.safety.set_timer(100001)
+    self._rx(self._idle())
+    self.safety.set_timer(0xfffffff0)
+    self._rx(self._wheel(counter=1))
+    self.safety.set_timer(100)
+    self._rx(self._stalk())
+    self.assertFalse(self._tx(self._steer()))
+    self._rx(self._idle())
+    self._rx(self._epas())
+    self._rx(self._stalk())
+    self.assertTrue(self._tx(self._steer()))
+
+  def test_coop_rate_blocks_new_pulls_not_active_steering(self):
+    for sign in (-1, 1):
+      self._start_coop(rate=40 * sign)
+      self.assertFalse(self._tx(self._steer()))
+      self._rx(self._wheel(39.5 * sign, counter=2))
+      self._rx(self._stalk())
+      self.assertFalse(self._tx(self._steer()))
+      self._rx(self._idle())
+      self._rx(self._stalk())
+      self._rx(self._wheel(80 * sign, counter=3))
+      self.assertTrue(self._tx(self._steer()))
+
+  def test_coop_invalid_wheel_and_replayed_or_corrupt_feedback(self):
+    for wheel in (self._wheel(status=1, counter=1), self._wheel(rate=4095.5, counter=1),
+                  self._wheel(angle=819.1, counter=1), self._wheel()):
+      self._start_coop()
+      self._rx(wheel)
+      self.assertFalse(self._tx(self._steer()))
+    for epas in (True, False):
+      self._start_coop()
+      msg = self._epas() if epas else self._wheel(counter=1)
+      msg[0].data[7] ^= 1
+      self._rx(msg)
+      self.assertFalse(self._tx(self._steer()))
+    self._start_coop()
+    self.cnt_epas = 0
+    self._rx(self._epas())
+    self.assertFalse(self._tx(self._steer()))
 
   def test_default_off_hands_on_exits(self):
     self._init(0)

@@ -1,6 +1,6 @@
 import math
 import os
-from opendbc.can import CANDefine
+from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
@@ -9,6 +9,7 @@ from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
 from opendbc.car.tesla.preap.engagement import PreAPEngagement
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.preap.pedal_feedback import PedalFeedback
+from opendbc.car.tesla.preap.sp.platform import preap_cooperative_steering
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from opendbc.car.tesla.values import CANBUS, DBC, CruiseButtons
 
@@ -21,6 +22,23 @@ _MAP_MAX_AGE_S = 10.0  # UI_gpsVehicleSpeed ~1 Hz; 10 missed frames is stale.
 _MAP_TYPE_UNKNOWN = 0
 _MAP_TYPE_UNLIMITED = 30
 _MAP_TYPE_SNA = 31
+_COOP_MAX_AGE_NS = 100_000_000
+_COOP_MAIN_RATE_LIMIT = 40.0  # deg/s
+
+
+class _SteeringSensor:
+  """A repeat invalidates the sample; a skipped counter does not."""
+
+  def __init__(self):
+    self.counter = -1.0
+    self.timestamp = 0
+
+  def observe(self, timestamp: int, counter: float, valid: bool) -> None:
+    self.timestamp = timestamp if valid and counter != self.counter else 0
+    self.counter = counter
+
+  def fresh(self, now: int) -> bool:
+    return self.timestamp > 0 and 0 <= now - self.timestamp <= _COOP_MAX_AGE_NS
 
 
 def _tesla_map_speed_ms(cp_chassis) -> float:
@@ -118,6 +136,7 @@ class PreAPCarState(CarStateBase):
     self.longCtrlEvent = None
     self.preap_cc_cancel_needed = False
     self.preap_cc_engage_needed = False
+    self.preap_cc_abort_needed = False
 
     self.pedal = PedalFeedback()
     self.pedal_interceptor_value = 0.0
@@ -145,6 +164,14 @@ class PreAPCarState(CarStateBase):
     self._epas_hands = 0
     self._epas_rejecting = False
     self._epas_fault = False
+    self._coop = preap_cooperative_steering(CP)
+    self.coop_steering_valid = False
+    self._coop_pull_blocked = self._coop
+    if self._coop:
+      self._coop_last_batch_ns = 0
+      self._coop_hands_limit = min(2, self._hands_on_disengage_level())
+      self._coop_epas = _SteeringSensor()
+      self._coop_wheel = _SteeringSensor()
     self._pull_inhibit = False
     self._pull_inhibit_clear_timing = False
     self._pull_inhibit_clear_ts_ms = 0
@@ -153,7 +180,47 @@ class PreAPCarState(CarStateBase):
     return False
 
   def _pause_effective(self) -> bool:
-    return bool(int(getattr(self.CP_SP, "flags", 0) or 0) & int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE))
+    return not self._coop and bool(int(getattr(self.CP_SP, "flags", 0) or 0) & int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE))
+
+  def _update_coop_guard(self, cp: CANParser) -> None:
+    # An empty CAN update leaves the parser clock frozen. Do not authorize
+    # steering from that snapshot or from a clock regression.
+    now = cp._last_update_nanos
+    valid = now > self._coop_last_batch_ns
+    if self.coop_steering_valid:
+      # A late CAN batch cannot retroactively bridge a feedback outage.
+      valid &= self._coop_epas.fresh(now) and self._coop_wheel.fresh(now)
+    self._coop_last_batch_ns = max(now, self._coop_last_batch_ns)
+
+    # Consume every sample, including same-timestamp frames. A later healthy
+    # frame may restore sensor health, but cannot undo a takeover this tick.
+    epas = cp.vl_all["EPAS_sysStatus"]
+    for stamp, counter, torque, hands, status, error, fault, angle in zip(
+      cp.ts_nanos_all["EPAS_sysStatus"]["EPAS_sysStatusCounter"], epas["EPAS_sysStatusCounter"],
+      epas["EPAS_torsionBarTorque"], epas["EPAS_handsOnLevel"], epas["EPAS_eacStatus"], epas["EPAS_eacErrorCode"],
+      epas["EPAS_steeringFault"], epas["EPAS_internalSAS"], strict=True,
+    ):
+      # Raw torque 0, 4094 and 4095 all lie outside the open ±3 Nm interval.
+      safe = (-3.0 < torque < 3.0 and hands < self._coop_hands_limit and not fault and -819.200012 <= angle <= 819
+              and status in (0, 1, 2) and not (status == 0 and error in (3, 6, 7, 8, 9, 11)))
+      self._coop_epas.observe(stamp, counter, safe)
+      valid &= self._coop_epas.fresh(now)
+
+    wheel = cp.vl_all["STW_ANGLHP_STAT"]
+    rapid = abs(cp.vl["STW_ANGLHP_STAT"]["StW_AnglHP_Spd"]) >= _COOP_MAIN_RATE_LIMIT
+    for stamp, counter, rate, angle, status in zip(
+      cp.ts_nanos_all["STW_ANGLHP_STAT"]["MC_STW_ANGLHP_STAT"], wheel["MC_STW_ANGLHP_STAT"],
+      wheel["StW_AnglHP_Spd"], wheel["StW_AnglHP"], wheel["StW_AnglHP_Sens_Stat"], strict=True,
+    ):
+      # Raw 0x3fff is SNA for both high-precision signals.
+      safe = status == 0 and -4096 <= rate < 4095.5 and -819.2 <= angle <= 819
+      self._coop_wheel.observe(stamp, counter, safe)
+      valid &= self._coop_wheel.fresh(now)
+      rapid |= abs(rate) >= _COOP_MAIN_RATE_LIMIT
+
+    self.coop_steering_valid = valid and self._coop_epas.fresh(now) and self._coop_wheel.fresh(now)
+    # Rapid steering blocks new pulls only; it is not itself a takeover.
+    self._coop_pull_blocked = not self.coop_steering_valid or rapid
 
   def _hands_on_disengage_level(self) -> int:
     safety_param = 0
@@ -212,8 +279,11 @@ class PreAPCarState(CarStateBase):
     # Swallow the host edge, drop stale pending/double-pull state, and leave
     # an already-active pedal target alone. Held MAIN must not become an
     # edge when the hold expires.
-    if self._pull_inhibit or self._hands_on_pause_gate():
+    if self._coop_pull_blocked or self._pull_inhibit or self._hands_on_pause_gate():
       if rising_main:
+        # Suppressing MAIN on the host does not stop the DI seeing the pull.
+        if self._coop and not self.CP.openpilotLongitudinalControl and not self.engagement.enableLongControl:
+          self.preap_cc_abort_needed = True
         cruise_buttons = prev_cruise_buttons
       self._clear_unadmitted_pull_state()
     return self._orig_process_buttons(cruise_buttons, prev_cruise_buttons, curr_time_ms, *args, **kwargs)
@@ -254,7 +324,10 @@ class PreAPCarState(CarStateBase):
     ret.enableLongControl = False
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
-    epas = can_parsers[Bus.chassis].vl["EPAS_sysStatus"]
+    cp_chassis = can_parsers[Bus.chassis]
+    epas = cp_chassis.vl["EPAS_sysStatus"]
+    if self._coop:
+      self._update_coop_guard(cp_chassis)
     self._epas_hands = int(epas["EPAS_handsOnLevel"])
     eac_status = self.can_defines["EPAS_sysStatus"]["EPAS_eacStatus"].get(int(epas["EPAS_eacStatus"]), None)
     eac_error = self.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas["EPAS_eacErrorCode"]), None)
@@ -266,11 +339,15 @@ class PreAPCarState(CarStateBase):
     cruise_before = bool(self.engagement.cruiseEnabled)
     structs.CarState = _DeprecatedCarStateForwarder
     try:
-      ret = update_preap(self, can_parsers)
+      ret = update_preap(self, can_parsers, coop_disengage=self._coop and not self.coop_steering_valid)
     finally:
       structs.CarState = _REAL_CAR_STATE
     if isinstance(ret, _DeprecatedCarStateForwarder):
       ret = ret.unwrap()
+    # Latch until apply: process_buttons clears its one-frame intents and
+    # controls may not run on the same tick as the takeover.
+    if self._coop and not self.CP.openpilotLongitudinalControl and cruise_before and ret.steeringDisengage:
+      self.preap_cc_abort_needed = True
     unadmitted_held = (not cruise_before) and self._hands_on_pause_gate()
     if unadmitted_held:
       self._revoke_unadmitted_held_hands(ret)

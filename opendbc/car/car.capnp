@@ -369,6 +369,7 @@ struct CarControl {
   # Blinker controls
   leftBlinker @15: Bool;
   rightBlinker @16: Bool;
+  laneChangeActive @19 :Bool;  # starting or finishing, not waiting for a nudge
 
   orientationNED @13 :List(Float32);
   angularVelocity @14 :List(Float32);
@@ -383,6 +384,7 @@ struct CarControl {
     # lateral commands, mutually exclusive
     torque @2: Float32;  # [0.0, 1.0]
     steeringAngleDeg @3: Float32;
+    cooperativeOffsetDeg @9 :Float32;  # applied part of steeringAngleDeg due to driver input
     curvature @7: Float32;
 
     # longitudinal commands

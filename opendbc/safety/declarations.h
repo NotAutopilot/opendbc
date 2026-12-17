@@ -295,6 +295,14 @@ typedef struct {
   bool radar_emulation;
   bool pedal_calibration;
   bool hands_on_pause;
+  bool cooperative_steering;
+  bool coop_epas_valid;
+  bool coop_stw_valid;
+  bool coop_wheel_fast;
+  uint8_t coop_epas_counter;
+  uint8_t coop_stw_counter;
+  uint32_t coop_epas_ts;
+  uint32_t coop_stw_ts;
   uint8_t pedal_bus;
   int hands_on_disengage_level;
   int hands_on_level;

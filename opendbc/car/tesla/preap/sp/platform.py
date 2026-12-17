@@ -10,6 +10,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 
 PREAP_PLATFORM = "TESLA_MODEL_S_PREAP"
+PREAP_FLAG_COOPERATIVE_STEERING = 1 << 7
 
 
 def is_preap_platform(CP_or_candidate) -> bool:
@@ -19,6 +20,11 @@ def is_preap_platform(CP_or_candidate) -> bool:
   if fingerprint is not None:
     return fingerprint == CAR.TESLA_MODEL_S_PREAP
   return CP_or_candidate == CAR.TESLA_MODEL_S_PREAP
+
+
+def preap_cooperative_steering(CP) -> bool:
+  return bool(is_preap_platform(CP) and CP.safetyConfigs and
+              CP.safetyConfigs[0].safetyParam & PREAP_FLAG_COOPERATIVE_STEERING)
 
 
 def is_preap_ui_platform(bundle_platform: str = "", CP=None) -> bool:

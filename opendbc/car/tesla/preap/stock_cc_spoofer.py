@@ -27,42 +27,65 @@ CC_ENGAGE_TIMEOUT_FRAMES = 50  # 500 ms at 100 Hz
 
 
 class StockCCSpoofer:
-  """Stalk-spoof state machine. One TX slot per `frame % 10 == 0`."""
+  """10 Hz stalk requests, with immediate cancellation on a hard exit."""
 
   def __init__(self):
     self.cc_engage_phase = _PHASE_IDLE
     self.cc_engage_start_frame = 0
     self.cancel_pending = False
     self.cancel_frame = -1_000_000
+    self.abort_frame = None
+    self.last_abort_send = None
     self.prev_di_cc_engaged = False
     self.pcc_event = None
 
-  def update(self, CS, frame, tesla_can, can_bus_party):
+  def update(self, CS, frame, tesla_can, can_bus_party, *, allow_set=True):
     can_sends = []
+    di_state = getattr(CS, "di_cruise_state", "OFF")
+    cancel = getattr(CS, "preap_cc_cancel_needed", False)
+    engage = getattr(CS, "preap_cc_engage_needed", False)
+    CS.preap_cc_cancel_needed = False
+    CS.preap_cc_engage_needed = False
 
-    # --- Bridge engagement-FSM intent to internal state ---
-    if getattr(CS, "preap_cc_cancel_needed", False):
-      self.cancel_pending = True
-      self.cancel_frame = frame
-      # Cancel beats engage: abort any in-flight ENGAGING.
+    # Unlike the normal first-pull cancel, a takeover has no handoff delay.
+    # Watch for a late DI response to a SET already on the bus. A new
+    # explicit engagement can supersede the watch only after DI is inactive.
+    inactive = di_state in ("OFF", "STANDBY")
+    if getattr(CS, "preap_cc_abort_needed", False):
+      CS.preap_cc_abort_needed = False
       self.cc_engage_phase = _PHASE_IDLE
-      CS.preap_cc_cancel_needed = False
+      self.cancel_pending = False
+      self.abort_frame = frame
+      self.last_abort_send = None
+    elif self.abort_frame is not None and self.last_abort_send is not None and inactive:
+      if engage or cancel or frame - self.abort_frame >= CC_ENGAGE_TIMEOUT_FRAMES:
+        self.abort_frame = None
 
-    if getattr(CS, "preap_cc_engage_needed", False) and self.cc_engage_phase == _PHASE_IDLE:
+    if self.abort_frame is not None:
+      running = di_state in ("ENABLED", "OVERRIDE", "STANDSTILL")
+      if self.last_abort_send is None or (running and frame - self.last_abort_send >= 10):
+        sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.CANCEL)
+        if sent is not None:
+          can_sends.append(sent)
+          self.last_abort_send = frame
+    elif cancel:
+      if not self.cancel_pending:
+        self.cancel_frame = frame
+      self.cancel_pending = True
+      self.cc_engage_phase = _PHASE_IDLE
+    elif engage and self.cc_engage_phase == _PHASE_IDLE:
       self.cc_engage_phase = _PHASE_ENGAGING
       self.cc_engage_start_frame = frame
-      carlog.debug("StockCC: ENGAGING (di=%s)", getattr(CS, "di_cruise_state", "OFF"))
-      CS.preap_cc_engage_needed = False
+      carlog.debug("StockCC: ENGAGING (di=%s)", di_state)
 
-    # --- TX one frame per 10ms slot (frame % 10 == 0) ---
     cancel_ready = (frame - self.cancel_frame) >= CANCEL_DELAY_FRAMES
-    if self.cancel_pending and cancel_ready and frame % 10 == 0:
-      sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.CANCEL)
-      if sent is not None:
-        can_sends.append(sent)
-        self.cancel_pending = False
+    if self.cancel_pending:
+      if cancel_ready and frame % 10 == 0:
+        sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.CANCEL)
+        if sent is not None:
+          can_sends.append(sent)
+          self.cancel_pending = False
     elif self.cc_engage_phase == _PHASE_ENGAGING and frame % 10 == 0:
-      di_state = getattr(CS, "di_cruise_state", "OFF")
       timed_out = (frame - self.cc_engage_start_frame) >= CC_ENGAGE_TIMEOUT_FRAMES
       if timed_out:
         carlog.warning("StockCC: engage timeout after %d frames",
@@ -71,13 +94,13 @@ class StockCCSpoofer:
       elif di_state == "ENABLED":
         carlog.debug("StockCC: ENABLED — exiting ENGAGING")
         self.cc_engage_phase = _PHASE_IDLE
-      else:
+      elif allow_set:
         sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.SET_ACCEL)
         if sent is not None:
           can_sends.append(sent)
 
     # --- Edge events for teslaCCEngaged / teslaCCDisengaged ---
-    di_cc_engaged = getattr(CS, "di_cruise_state", "OFF") == "ENABLED"
+    di_cc_engaged = di_state == "ENABLED"
     if di_cc_engaged and not self.prev_di_cc_engaged:
       self.pcc_event = "teslaCCEngaged"
     elif not di_cc_engaged and self.prev_di_cc_engaged:
