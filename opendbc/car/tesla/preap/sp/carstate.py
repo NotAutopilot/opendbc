@@ -118,6 +118,7 @@ class PreAPCarState(CarStateBase):
     self.autopark = False
     self.autopark_prev = False
     self.cruise_enabled_prev = False
+    self.real_brake_pressed = True  # Inhibit pedal output until the first CAN update.
     self.hands_on_level = 0
     self.das_control = None
     self.cruise_buttons = 0
@@ -138,6 +139,11 @@ class PreAPCarState(CarStateBase):
     self.preap_cc_engage_needed = False
     self.preap_cc_abort_needed = False
 
+    self.pedal_gesture_blocked = False
+    self._pedal_update_ns = 0
+    self._pedal_sample_ns: dict[str, int] = {}
+    self._coalesced_main = False
+    self._batch_hands_on = False
     self.pedal = PedalFeedback()
     self.pedal_interceptor_value = 0.0
     self.pedal_timeout = True
@@ -173,8 +179,7 @@ class PreAPCarState(CarStateBase):
       self._coop_epas = _SteeringSensor()
       self._coop_wheel = _SteeringSensor()
     self._pull_inhibit = False
-    self._pull_inhibit_clear_timing = False
-    self._pull_inhibit_clear_ts_ms = 0
+    self._pull_inhibit_clear_ns: int | None = None
 
   def update_button_enable(self, buttonEvents):
     return False
@@ -237,40 +242,42 @@ class PreAPCarState(CarStateBase):
       and not self._epas_fault
     )
 
-  def _clear_unadmitted_pull_state(self) -> None:
-    self.engagement.pending_enable = False
-    self.engagement.stalk_pull_time_ms = 0
-    self.engagement.prev_stalk_pull_time_ms = -1000
-    self.engagement.pending_cancel_at_ms = 0
-
   def _reset_pull_inhibit(self) -> None:
     self._pull_inhibit = False
-    self._pull_inhibit_clear_timing = False
-    self._pull_inhibit_clear_ts_ms = 0
+    self._pull_inhibit_clear_ns = None
 
-  def _update_pull_inhibit(self, now_ms: int) -> None:
+  def _update_pull_inhibit(self, curr_time_ms: int, stalk_sample_ns: int | None) -> None:
     if not self._pause_effective() or self._epas_rejecting or self._epas_fault:
       self._reset_pull_inhibit()
       return
 
-    if self._epas_hands >= self._hands_on_disengage_level():
+    hands_on = self._epas_hands >= self._hands_on_disengage_level()
+    if hands_on or (stalk_sample_ns is not None and self._batch_hands_on):
       self._pull_inhibit = True
-      self._pull_inhibit_clear_timing = False
+      self._pull_inhibit_clear_ns = None
+
+    if hands_on or not self._pull_inhibit:
       return
 
-    if not self._pull_inhibit:
+    # Start at the update that observed clear, even if it also contained
+    # hands-on. A lever sampled before expiry stays blocked on late delivery.
+    if self._pull_inhibit_clear_ns is None:
+      self._pull_inhibit_clear_ns = curr_time_ms * 1_000_000 if stalk_sample_ns is None else self._pedal_update_ns
       return
 
-    if not self._pull_inhibit_clear_timing:
-      self._pull_inhibit_clear_timing = True
-      self._pull_inhibit_clear_ts_ms = now_ms
-      return
-
-    if now_ms - self._pull_inhibit_clear_ts_ms >= PREAP_HANDS_ON_RESUME_MS:
+    sample_ns = curr_time_ms * 1_000_000 if stalk_sample_ns is None else stalk_sample_ns
+    if sample_ns - self._pull_inhibit_clear_ns >= PREAP_HANDS_ON_RESUME_MS * 1_000_000:
       self._reset_pull_inhibit()
 
-  def _process_buttons(self, cruise_buttons, prev_cruise_buttons, curr_time_ms=0, *args, **kwargs):
-    self._update_pull_inhibit(int(curr_time_ms or 0))
+  def _process_buttons(self, cruise_buttons, prev_cruise_buttons, curr_time_ms,
+                       v_ego, speed_units, use_pedal, pedal_long_allowed,
+                       long_control_allowed, real_brake_pressed, di_cruise_state="OFF", *,
+                       pedal_input_valid=True, stalk_sample_ns=None):
+    self._update_pull_inhibit(curr_time_ms, stalk_sample_ns)
+    if use_pedal and self.pedal_gesture_blocked:
+      # Keep the lateral edge for the host's no-entry alert, never a pending
+      # pedal gesture that can complete after the lockout ends.
+      long_control_allowed = False
     rising_main = (
       cruise_buttons == CruiseButtons.MAIN
       and prev_cruise_buttons != CruiseButtons.MAIN
@@ -285,8 +292,13 @@ class PreAPCarState(CarStateBase):
         if self._coop and not self.CP.openpilotLongitudinalControl and not self.engagement.enableLongControl:
           self.preap_cc_abort_needed = True
         cruise_buttons = prev_cruise_buttons
-      self._clear_unadmitted_pull_state()
-    return self._orig_process_buttons(cruise_buttons, prev_cruise_buttons, curr_time_ms, *args, **kwargs)
+      self.engagement.cancel_pending_pull()
+      pedal_input_valid = False
+    elif use_pedal and self._coalesced_main:
+      self.engagement.drop_pedal_longitudinal()
+    return self._orig_process_buttons(
+      cruise_buttons, prev_cruise_buttons, curr_time_ms, v_ego, speed_units, use_pedal, pedal_long_allowed,
+      long_control_allowed, real_brake_pressed, di_cruise_state, pedal_input_valid=pedal_input_valid, stalk_sample_ns=stalk_sample_ns)
 
   def _handle_steering_disengage(self, steering_disengage):
     if self._epas_rejecting or self._epas_fault:
@@ -299,7 +311,7 @@ class PreAPCarState(CarStateBase):
     if self._hands_on_pause_gate():
       if steering_disengage and not self.engagement.prev_steering_disengage:
         # Pause lateral only. Keep already-active healthy pedal cruise.
-        self._clear_unadmitted_pull_state()
+        self.engagement.cancel_pending_pull()
       self.engagement.prev_steering_disengage = steering_disengage
       return
     if not self._pause_effective():
@@ -312,14 +324,12 @@ class PreAPCarState(CarStateBase):
     self.engagement.enableJustCC = False
     self.engagement.preap_cc_cancel_needed = False
     self.engagement.preap_cc_engage_needed = False
-    self.engagement.pedal_speed_kph = 0.0
-    self._clear_unadmitted_pull_state()
+    self.engagement.cancel_pending_pull()
     self.cruiseEnabled = False
     self.enableLongControl = False
     self.enableJustCC = False
     self.preap_cc_cancel_needed = False
     self.preap_cc_engage_needed = False
-    self.pedal_speed_kph = 0.0
     ret.cruiseState.enabled = False
     ret.enableLongControl = False
 
