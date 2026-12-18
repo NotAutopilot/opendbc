@@ -84,10 +84,10 @@ def test_angle_tx_yield_release_and_active_lane_change(sign):
   rig = SteeringRig()
   rig.cc.actuators.steeringAngleDeg = 4 * sign
   for i in range(360):
-    output, mode = rig.tick(torque=-2 * sign if i < 20 else 0, epas=i % 4 == 0)
+    output, mode = rig.tick(torque=-2 * sign if i < 28 else 0, epas=i % 4 == 0)
     if i % 2 == 0:
       assert mode == 1
-    if i in (18, 19):
+    if i in (26, 27):
       assert output.steeringAngleDeg * sign < -2
       assert output.steeringAngleDeg - output.cooperativeOffsetDeg == pytest.approx(4 * sign)
   assert output.cooperativeOffsetDeg == pytest.approx(0, abs=1e-5)
@@ -99,7 +99,9 @@ def test_angle_tx_yield_release_and_active_lane_change(sign):
   assert mode == 1 and output.cooperativeOffsetDeg == 0
   rig.cc.leftBlinker = sign > 0
   rig.cc.rightBlinker = sign < 0
-  rig.tick(torque=-2 * sign)
+  for _ in range(11):
+    output, _ = rig.tick(torque=-2 * sign)
+    assert output.cooperativeOffsetDeg == 0
   output, mode = rig.tick(torque=-2 * sign)
   assert mode == 1 and output.cooperativeOffsetDeg * sign < 0
 
@@ -194,7 +196,7 @@ def test_highway_rate_limited_turn_progresses_then_stale_epas_disables():
   rig = SteeringRig(speed=30)
   rig.cc.actuators.steeringAngleDeg = 5
   for i in range(80):
-    output, mode = rig.tick(torque=-1, epas=i % 4 == 0)
+    output, mode = rig.tick(torque=-1.5, epas=i % 4 == 0)
     if mode is not None:
       assert mode == 1
   assert 0.0 < output.steeringAngleDeg < 4.0

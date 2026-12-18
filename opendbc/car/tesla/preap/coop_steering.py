@@ -15,10 +15,13 @@ from opendbc.car.vehicle_model import VehicleModel
 DT = DT_CTRL * CarControllerParams.STEER_STEP
 LIMITS = CarControllerParams.ANGLE_LIMITS
 ENTRY_ACCEL = 300.0  # deg/s²
-DEADZONE_NM = 0.5
+DEADZONE_NM = 0.75
+CONFIRM_FRAMES = round(0.10 / DT)
+NUDGE_RELEASE_NM = 0.5
 TORQUE_RANGE = 2.5 - DEADZONE_NM
-MAX_LAT_ACCEL = 2.0  # m/s² at full driver input
-DELTA_PER_NM = min(125.0 * DT, LIMITS.MAX_ANGLE_RATE / TORQUE_RANGE)  # deg/frame/Nm
+MAX_LAT_ACCEL = 1.25  # m/s² at full driver input
+MAX_GAIN = 8.0  # deg/Nm
+DELTA_PER_NM = 60.0 * DT  # deg/frame/Nm
 
 
 def _bound(value: float, limit: float) -> float:
@@ -35,28 +38,36 @@ class CooperativeSteering:
     self._delta = 0.0
     self._offset = 0.0
     self._nudge = 0
+    self._direction = 0
+    self._held_frames = 0
     self.applied_offset = 0.0
 
   def _update_offset(self, torque: float, speed: float, lane: int, upstream_step: float, VM: VehicleModel) -> None:
     # A held lane-change nudge is not another steering request. Opposing torque still works.
     nudge = lane or self._nudge
-    self._nudge = nudge if nudge * torque > DEADZONE_NM else 0
+    self._nudge = nudge if nudge * torque > NUDGE_RELEASE_NM else 0
     if self._nudge or lane * self._offset > 0.0:
       self._offset = 0.0
-    if self._nudge:
-      return
-
-    effort = torque - _bound(torque, DEADZONE_NM)
+    # Rack feedback can alternate every 80-100 ms. Require sustained effort
+    # before adding assistance, never before unwinding it or checking takeover.
+    effort = 0.0 if self._nudge else torque - _bound(torque, DEADZONE_NM)
+    direction = (effort > 0) - (effort < 0)
+    if direction != self._direction:
+      self._direction = direction
+      self._held_frames = 0
+    if direction and self._held_frames < CONFIRM_FRAMES:
+      self._held_frames += 1
+      effort = 0.0
     if effort == 0.0 and self._offset == 0.0:
       return
     curvature = MAX_LAT_ACCEL / max(1.0, speed)**2
     full_angle = math.degrees(VM.get_steer_from_curvature(curvature, speed, 0.0))
-    gain = min(full_angle, LIMITS.STEER_ANGLE_MAX) / TORQUE_RANGE
+    # At low speeds the curvature limit alone makes the spring very soft:
+    # minor torque can build a large offset that persists through a reversal.
+    # Limit both travel and slew without delaying the measured torque.
+    gain = min(full_angle / TORQUE_RANGE, MAX_GAIN)
     target = _bound(effort, TORQUE_RANGE) * gain
-    # The spring's holding torque makes the offset decay on release. A stronger
-    # push can increase the response rate, but cannot move the target farther.
-    holding = self._offset / gain
-    step = _bound(target - self._offset, abs(effort - holding) * DELTA_PER_NM)
+    step = (target - self._offset) * min(DELTA_PER_NM / gain, 1.0)
     if step * upstream_step > 0.0:
       step -= _bound(upstream_step, abs(step))
     self._offset += step
