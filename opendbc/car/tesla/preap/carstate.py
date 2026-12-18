@@ -9,7 +9,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, CruiseButtons
 from opendbc.car.tesla.preap.engagement import PEDAL_STALK_MAX_GAP_MS
 from opendbc.car.tesla.preap.nap_conf import nap_conf, PEDAL_DI_PRESSED
-from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
+from opendbc.car.tesla.preap.constants import HANDS_ON_DISENGAGE_LEVEL
 
 # Pre-AP door signal names from GTW_carState
 _DOORS = ("DOOR_STATE_FL", "DOOR_STATE_FR", "DOOR_STATE_RL", "DOOR_STATE_RR", "DOOR_STATE_FrontTrunk", "BOOT_STATE")
@@ -32,13 +32,9 @@ def nap_stalk_follow_distance(dtr_dist: int) -> int:
   return min((int(dtr_dist) // _DTR_STEP) + 1, 7)
 
 
-def _hands_on_disengage_level(cs):
-  safety_param = 0
-  cp = getattr(cs, "CP", None)
-  configs = getattr(cp, "safetyConfigs", None) if cp is not None else None
-  if configs:
-    safety_param = int(configs[0].safetyParam)
-  return get_hands_on_disengage_level(safety_param)
+def _epas_takeover(hands: float, status: float, error: float) -> bool:
+  # EAC_FAULT or EAC_INHIBITED with angle/rate request or safety rejection.
+  return hands >= HANDS_ON_DISENGAGE_LEVEL or status == 3 or (status == 0 and error in (6, 7, 8, 9))
 
 
 def _sdm1_seatbelt_unlatched(cp_chassis):
@@ -110,7 +106,7 @@ def _pedal_samples_fresh(cs, cp: CANParser) -> bool:
   )
 
 
-def update_preap(cs, can_parsers):
+def update_preap(cs, can_parsers, *, coop_disengage: bool = False):
   cp_ap_party = can_parsers[Bus.ap_party]
   cp_pt = can_parsers[Bus.pt]
   cp_chassis = can_parsers[Bus.chassis]
@@ -134,9 +130,21 @@ def update_preap(cs, can_parsers):
   epas_status = cp_chassis.vl["EPAS_sysStatus"]
   cs.hands_on_level = epas_status["EPAS_handsOnLevel"]
   ret.steeringAngleDeg = -epas_status["EPAS_internalSAS"]
-  ret.steeringRateDeg = -cp_chassis.vl["STW_ANGLHP_STAT"]["StW_AnglHP_Spd"]
+  steering_rate = cp_chassis.vl["STW_ANGLHP_STAT"]["StW_AnglHP_Spd"]
+  ret.steeringRateDeg = -steering_rate
   ret.steeringTorque = -epas_status["EPAS_torsionBarTorque"]
-  ret.steeringPressed = cs.update_steering_pressed(abs(ret.steeringTorque) > STEER_THRESHOLD, 5)
+  if coop_disengage:
+    # Invalid samples must neither seed nor inherit a lane-change nudge.
+    cs.steering_pressed_cnt = 0
+    ret.steeringPressed = False
+    if not -20.5 < epas_status["EPAS_torsionBarTorque"] < 4094 * 0.01 - 20.5:
+      ret.steeringTorque = 0.0
+    if not -4096 <= steering_rate < 4095.5:
+      ret.steeringRateDeg = 0.0
+    if not -819.200012 <= epas_status["EPAS_internalSAS"] <= 819:
+      ret.steeringAngleDeg = 0.0
+  else:
+    ret.steeringPressed = cs.update_steering_pressed(abs(ret.steeringTorque) > STEER_THRESHOLD, 5)
 
   eac_status = cs.can_defines["EPAS_sysStatus"]["EPAS_eacStatus"].get(int(epas_status["EPAS_eacStatus"]), None)
   ret.steerFaultPermanent = eac_status == "EAC_FAULT"
@@ -145,16 +153,14 @@ def update_preap(cs, can_parsers):
   # never transitions to AVAILABLE/ACTIVE.
   ret.steerFaultTemporary = False
 
-  eac_error_code = cs.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas_status["EPAS_eacErrorCode"]), None)
-  # Disengage on hands-on override OR EPAS actively rejecting steering commands.
-  # Error codes 6/7/8/9 = EPAS request validators rejected angle/rate/safety.
-  # All indicate the EPAS stopped steering — driver must be notified immediately.
-  epas_rejecting = eac_status == "EAC_INHIBITED" and eac_error_code in (
-    "EAC_ERROR_HIGH_ANGLE_REQ", "EAC_ERROR_HIGH_ANGLE_RATE_REQ",
-    "EAC_ERROR_HIGH_ANGLE_SAFETY", "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY",
-  )
-  hands_threshold = _hands_on_disengage_level(cs)
-  ret.steeringDisengage = cs.hands_on_level >= hands_threshold or epas_rejecting
+  ret.steeringDisengage = coop_disengage or _epas_takeover(cs.hands_on_level, epas_status["EPAS_eacStatus"], epas_status["EPAS_eacErrorCode"])
+  # A later good sample in the same batch cannot undo a takeover.
+  epas = cp_chassis.vl_all["EPAS_sysStatus"]
+  if len(epas["EPAS_handsOnLevel"]) > 1 and not ret.steeringDisengage:
+    ret.steeringDisengage = any(
+      _epas_takeover(hands, status, error)
+      for hands, status, error in zip(epas["EPAS_handsOnLevel"], epas["EPAS_eacStatus"], epas["EPAS_eacErrorCode"], strict=True)
+    )
   cs.engagement.handle_steering_disengage(ret.steeringDisengage)
 
   # Cruise state
@@ -224,16 +230,12 @@ def update_preap(cs, can_parsers):
 
     # A later safe level in the same CAN batch must not hide an interruption.
     batch = cp_chassis.vl_all
-    epas = batch["EPAS_sysStatus"]
-    cs._batch_hands_on = any(level >= hands_threshold for level in epas["EPAS_handsOnLevel"])
     if CruiseButtons.CANCEL in batch["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]:
       button = CruiseButtons.CANCEL
     brake = brake or 1 in batch["DI_torque2"]["DI_brakePedal"] or 2 in batch["BrakeMessage"]["driverBrakeStatus"]
     hard_fault = (
       not pedal_transform_valid or not _pedal_can_usable(can_parsers)
       or ret.accFaulted or 5 in batch["DI_state"]["DI_cruiseState"]
-      or ret.steerFaultPermanent or epas_rejecting or 3 in epas["EPAS_eacStatus"]
-      or any(status == 0 and error in (6, 7, 8, 9) for status, error in zip(epas["EPAS_eacStatus"], epas["EPAS_eacErrorCode"], strict=True))
     )
     left_drive = ret.gearShifter != structs.CarState.GearShifter.drive or any(gear != 4 for gear in batch["DI_torque2"]["DI_gear"])
     if hard_fault or left_drive:
@@ -245,7 +247,6 @@ def update_preap(cs, can_parsers):
       and eac_status in ("EAC_INHIBITED", "EAC_AVAILABLE", "EAC_ACTIVE") and speed_units is not None
       and not any(cp_chassis.vl["GTW_carState"][door] or any(batch["GTW_carState"][door]) for door in _DOORS)
       and all(status == 1 for status in batch["SDM1"]["SDM_bcklDrivStatus"])
-      and not cs._batch_hands_on
     )
 
   button_events = cs.engagement.process_buttons(

@@ -78,7 +78,6 @@ class CarParamsSP:
     default_factory=lambda: CarParamsSP.MadsSteeringMode.remainActive
   )
   madsCapabilityContractVersion: int = auto_field()
-  madsHandsOnPauseAvailable: bool = auto_field()
   preapLateralEngagementMode: 'CarParamsSP.PreapLateralEngagementMode' = field(
     default_factory=lambda: CarParamsSP.PreapLateralEngagementMode.independent
   )

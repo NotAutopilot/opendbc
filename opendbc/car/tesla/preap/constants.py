@@ -58,27 +58,5 @@ PREAP_MAX_ANGLE_RATE_UP = 7.5     # deg/frame @ 50 Hz (375 deg/s)
 PREAP_MAX_ANGLE_RATE_DOWN = 8.5   # deg/frame @ 50 Hz (425 deg/s)
 PREAP_MAX_STEER_ERROR_DEG = 20.0  # max command offset from measured steering wheel
 
-# EPAS hands-on disengage/pause threshold encoded in safetyParam bits 8-9.
-# Keep decoding old safety snapshots exactly as Panda does. New settings only select 2 or 3.
-HANDS_ON_DISENGAGE_LEVEL_DEFAULT = 2
-HANDS_ON_LEVEL_SHIFT = 8
-HANDS_ON_LEVEL_MASK = 0x3
-
-
-def get_hands_on_disengage_level(safety_param: int) -> int:
-  encoded = (int(safety_param) >> HANDS_ON_LEVEL_SHIFT) & HANDS_ON_LEVEL_MASK
-  if encoded in (1, 2, 3):
-    return encoded
-  return HANDS_ON_DISENGAGE_LEVEL_DEFAULT
-
-
-def parse_hands_on_level_param(raw) -> int:
-  if isinstance(raw, bool) or not isinstance(raw, (int, str, bytes, bytearray)):
-    return HANDS_ON_DISENGAGE_LEVEL_DEFAULT
-  try:
-    if isinstance(raw, (bytes, bytearray)):
-      raw = raw.decode("utf-8")
-    value = int(raw)
-  except ValueError:
-    return HANDS_ON_DISENGAGE_LEVEL_DEFAULT
-  return 3 if value == 3 else HANDS_ON_DISENGAGE_LEVEL_DEFAULT
+# EPAS driver takeover threshold, independent of safetyParam.
+HANDS_ON_DISENGAGE_LEVEL = 2

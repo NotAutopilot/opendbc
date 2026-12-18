@@ -441,7 +441,6 @@ def advertise_mads_capability_contract_v1(car_params: structs.CarParams, ret: st
     ret.madsMainCruiseInputKind = structs.CarParamsSP.MadsMainCruiseInputKind.stateful
     ret.madsFullSettingsAvailable = True
   ret.madsRequired = False
-  ret.madsHandsOnPauseAvailable = False
   return ret
 
 

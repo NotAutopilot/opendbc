@@ -39,7 +39,7 @@
 // ALL ACTUAL SAFETY CHECKS REMAIN FULLY ACTIVE:
 //   - Steering angle + rate limits via steer_angle_cmd_checks_vm()
 //   - safety.controls_allowed gating on all TX
-//   - Hands-on: decoded safetyParam bits 8-9 (0=>2); pause (bit 3) inhibits lat only
+//   - EPAS hands-on level 2 or 3 drops both steering and cruise
 //   - Disengage on EPAS error codes 6-9
 //   - Disengage on door open, gear out of Drive
 //   - Disengage on stalk cancel (with 600ms echo filter)
@@ -79,15 +79,14 @@ void can_set_checksum(CANPacket_t *packet);
 #define PREAP_FLAG_RADAR_EMULATION      2U
 // Leftover bit. Position comes from host 0x560, not this flag.
 #define PREAP_FLAG_RADAR_BEHIND_NOSECONE 4U
-#define PREAP_FLAG_HANDS_ON_PAUSE        8U
+// Retired bits 3 and 8-9 must not change takeover behavior.
 #define PREAP_FLAG_PEDAL_BUS_ZERO       (1U << 5)
 #define PREAP_FLAG_PEDAL_CALIBRATION    (1U << 6)
-#define PREAP_HANDS_ON_LEVEL_SHIFT      8U
-#define PREAP_HANDS_ON_LEVEL_MASK       3U
+#define PREAP_FLAG_COOPERATIVE_STEERING (1U << 7)
+#define PREAP_COOP_TIMEOUT_US           100000U
 #define PREAP_HANDS_ON_DISENGAGE_LEVEL  2
 #define PREAP_CALIBRATION_ALLOWED_MASK  (PREAP_FLAG_PEDAL_CALIBRATION | PREAP_FLAG_PEDAL_BUS_ZERO)
 #define PREAP_CALIBRATION_SOURCE_TIMEOUT_US 1000000U
-#define PREAP_HANDS_ON_RESUME_US        1000000U
 
 // ============================================
 // State variables
@@ -98,12 +97,9 @@ void can_set_checksum(CANPacket_t *packet);
 #define preap_enable_pedal safety.preap.enable_pedal
 #define preap_radar_emulation safety.preap.radar_emulation
 #define preap_pedal_calibration safety.preap.pedal_calibration
-#define preap_hands_on_pause safety.preap.hands_on_pause
+#define preap_cooperative_steering safety.preap.cooperative_steering
 #define preap_pedal_bus safety.preap.pedal_bus
-#define preap_hands_on_disengage_level safety.preap.hands_on_disengage_level
 #define preap_hands_on_level safety.preap.hands_on_level
-#define preap_hands_on_clear_timing safety.preap.hands_on_clear_timing
-#define preap_hands_on_clear_ts safety.preap.hands_on_clear_ts
 #define preap_pedal_can safety.preap.pedal_can
 #define preap_gear safety.preap.gear
 #define preap_gear_prev safety.preap.gear_prev
@@ -283,13 +279,6 @@ static bool tesla_preap_calibration_window_open(uint32_t now) {
          (preap_gear == 3) &&
          (preap_di_brake_pressed || preap_brake_message_pressed);
 }
-
-static void tesla_preap_mads_exit(const DisengageReason reason) {
-  safety.steering_control_inhibited = false;
-  preap_hands_on_clear_timing = false;
-  mads_exit_controls(reason);
-}
-
 
 // CRC-8 lookup table (polynomial 0x1D) for steering angle re-addressing
 static const int preap_crc_lookup[256] = {
@@ -572,6 +561,61 @@ bool tesla_preap_radar_ready_debug(void) {
 // RX Hook
 // ============================================
 
+static bool preap_coop_check_freshness(void) {
+  // Expired samples stay invalid across the 32-bit timer wrap, even when
+  // the other sensor keeps sending and no steering has been requested.
+  if (safety_get_ts_elapsed(safety_ts, safety.preap.coop_epas_ts) > PREAP_COOP_TIMEOUT_US) {
+    safety.preap.coop_epas_valid = false;
+  }
+  if (safety_get_ts_elapsed(safety_ts, safety.preap.coop_stw_ts) > PREAP_COOP_TIMEOUT_US) {
+    safety.preap.coop_stw_valid = false;
+  }
+  return safety.preap.coop_epas_valid && safety.preap.coop_stw_valid;
+}
+
+static void preap_steering_exit(void) {
+  safety.steering_disengage = true;
+  mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
+  pcm_cruise_check(false);
+}
+
+static void tesla_preap_rx_all(const CANPacket_t *msg) {
+  tesla_preap_gtw_emulation(msg);
+  if (preap_cooperative_steering && (msg->bus == 0U)) {
+    // Check for an outage before a late sample can conceal it.
+    if (!preap_coop_check_freshness() && (safety.controls_allowed || safety.controls_allowed_lateral)) {
+      preap_steering_exit();
+    }
+    // STW_ANGLHP_STAT is not required by the legacy safety configurations.
+    if (msg->addr == 0xEU) {
+      bool valid = GET_LEN(msg) == 8U;
+      if (valid) {
+        const int angle = ((msg->data[0] & 0x3FU) << 8) | msg->data[1];
+        const int rate = ((msg->data[2] & 0x3FU) << 8) | msg->data[3];
+        const uint8_t counter = msg->data[6] >> 4;
+        int crc = 0xFF;
+        for (int i = 0; i < 7; i++) {
+          crc = preap_crc_lookup[crc ^ msg->data[i]];
+        }
+        valid = ((msg->data[4] & 3U) == 0U) && (angle != 16383) && (rate != 16383) &&
+                ((crc ^ 0xFF) == msg->data[7]) && (counter != safety.preap.coop_stw_counter);
+        safety.preap.coop_stw_counter = counter;
+        // 0.5 deg/s per count; block new pulls at or above 40 deg/s.
+        safety.preap.coop_wheel_fast = (rate <= 8112) || (rate >= 8272);
+      }
+      safety.preap.coop_stw_valid = valid;
+      safety.preap.coop_stw_ts = safety_ts;
+      if (!valid) {
+        preap_steering_exit();
+      }
+    }
+    if ((msg->addr == 0x370U) && (GET_LEN(msg) != 8U)) {
+      safety.preap.coop_epas_valid = false;
+      preap_steering_exit();
+    }
+  }
+}
+
 static void tesla_preap_rx_hook(const CANPacket_t *msg) {
   // Pedal interceptor (0x552) — may arrive on bus 0 OR bus 2 depending on wiring.
   // Must be handled BEFORE the bus-0-only bailout below.
@@ -609,35 +653,23 @@ static void tesla_preap_rx_hook(const CANPacket_t *msg) {
 
     bool epas_rejecting = (eac_status == 0) && (eac_error_code >= 6) && (eac_error_code <= 9);
     const bool eac_fault = (eac_status == 3);
+    if (preap_cooperative_steering) {
+      // Raw torque is 0.01 Nm/count biased by 2050. The open interval
+      // excludes both +/-3 Nm and every unavailable torque code.
+      const int torque = ((msg->data[2] & 0xFU) << 8) | msg->data[3];
+      const bool torsion_inhibit = (eac_status == 0) && ((eac_error_code == 3) || (eac_error_code == 11));
+      const uint8_t counter = tesla_preap_get_counter(msg);
+      safety.preap.coop_epas_valid = (torque > 1750) && (torque < 2350) && (angle_meas_new != 8191) &&
+                                    ((msg->data[0] & 4U) == 0U) && (eac_status <= 2) && !torsion_inhibit && !epas_rejecting &&
+                                    (tesla_preap_compute_checksum(msg) == tesla_preap_get_checksum(msg)) &&
+                                    (counter != safety.preap.coop_epas_counter);
+      safety.preap.coop_epas_counter = counter;
+      safety.preap.coop_epas_ts = safety_ts;
+    }
     preap_hands_on_level = hands_on_level;
-    const bool hands_on = hands_on_level >= preap_hands_on_disengage_level;
-    if (preap_hands_on_pause && !eac_fault && !epas_rejecting && hands_on && safety.controls_allowed_lateral) {
-      // Pause lat only. Keep already-active long; do not pcm_cruise_check(false)
-      // and do not admit a new long request while inhibited.
-      safety.steering_control_inhibited = true;
-      preap_hands_on_clear_timing = false;
-      safety.steering_disengage = false;
-    } else if (epas_rejecting || eac_fault || (hands_on && !preap_hands_on_pause)) {
-      safety.steering_disengage = true;
-      tesla_preap_mads_exit(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
-      pcm_cruise_check(false);
-    } else if (preap_hands_on_pause && safety.steering_control_inhibited) {
-      safety.steering_disengage = false;
-      const bool clear_ok = (hands_on_level < preap_hands_on_disengage_level) &&
-                            (preap_gear == 4) && !preap_doors_open &&
-                            safety.controls_allowed_lateral;
-      if (!clear_ok) {
-        preap_hands_on_clear_timing = false;
-      } else {
-        const uint32_t now = safety_ts;
-        if (!preap_hands_on_clear_timing) {
-          preap_hands_on_clear_timing = true;
-          preap_hands_on_clear_ts = now;
-        } else if (safety_get_ts_elapsed(now, preap_hands_on_clear_ts) >= PREAP_HANDS_ON_RESUME_US) {
-          safety.steering_control_inhibited = false;
-          preap_hands_on_clear_timing = false;
-        }
-      }
+    if (epas_rejecting || eac_fault || (hands_on_level >= PREAP_HANDS_ON_DISENGAGE_LEVEL) ||
+        (preap_cooperative_steering && !(safety.preap.coop_epas_valid && safety.preap.coop_stw_valid))) {
+      preap_steering_exit();
     } else {
       safety.steering_disengage = false;
     }
@@ -688,7 +720,7 @@ static void tesla_preap_rx_hook(const CANPacket_t *msg) {
     preap_gear_ts = preap_di_brake_ts;
     if ((preap_gear_prev == 4) && (preap_gear != 4)) {
       safety.controls_allowed = false;
-      tesla_preap_mads_exit(MADS_DISENGAGE_REASON_ACC_MAIN_OFF);
+      mads_exit_controls(MADS_DISENGAGE_REASON_ACC_MAIN_OFF);
     }
     preap_gear_prev = preap_gear;
   }
@@ -704,7 +736,7 @@ static void tesla_preap_rx_hook(const CANPacket_t *msg) {
     preap_doors_open = (d_fl == 1) || (d_fr == 1) || (d_rl == 1) || (d_rr == 1) || (d_ft == 1) || (d_tr == 1);
     if (preap_doors_open) {
       safety.controls_allowed = false;
-      tesla_preap_mads_exit(MADS_DISENGAGE_REASON_ACC_MAIN_OFF);
+      mads_exit_controls(MADS_DISENGAGE_REASON_ACC_MAIN_OFF);
     }
   }
 
@@ -712,14 +744,15 @@ static void tesla_preap_rx_hook(const CANPacket_t *msg) {
   // pcm_cruise_check latches only on a rising safety.cruise_engaged_prev. Board
   // heartbeat can drop safety.controls_allowed after 3s of lat-only without clearing
   // that prev, so a later held lever==2 would not re-admit. Force a rising
-  // edge only on a release-to-pull; held MAIN and inhibit/hands recovery
+  // edge only on a release-to-pull; held MAIN and hands recovery
   // alone must not rearm. Reuses safety.cruise_button_prev (IDLE=0) for the edge.
   if (msg->addr == 0x45U) {
     int lever = msg->data[0] & 0x3FU;
     const bool fresh_pull = (lever == 2) && (safety.cruise_button_prev != 2);
     if (lever == 2) {  // RWD = pull toward driver = enable
       if (fresh_pull && (preap_gear == 4) && !preap_doors_open &&
-          (preap_hands_on_level < preap_hands_on_disengage_level) &&
+          (preap_hands_on_level < PREAP_HANDS_ON_DISENGAGE_LEVEL) &&
+          (!preap_cooperative_steering || (safety.preap.coop_epas_valid && safety.preap.coop_stw_valid && !safety.preap.coop_wheel_fast)) &&
           !safety.steering_control_inhibited) {
         safety.cruise_engaged_prev = false;
         pcm_cruise_check(true);
@@ -729,7 +762,7 @@ static void tesla_preap_rx_hook(const CANPacket_t *msg) {
       uint32_t elapsed = safety_ts - preap_last_stalk_engage_us;
       if (elapsed > PREAP_CANCEL_ECHO_WINDOW_US) {
         pcm_cruise_check(false);
-        tesla_preap_mads_exit(MADS_DISENGAGE_REASON_BUTTON);
+        mads_exit_controls(MADS_DISENGAGE_REASON_BUTTON);
       }
     }
     safety.cruise_button_prev = lever;
@@ -767,6 +800,10 @@ static bool tesla_preap_tx_hook(const CANPacket_t *msg) {
   bool tx = true;
   bool violation = false;
 
+  if (preap_cooperative_steering && !preap_coop_check_freshness()) {
+    preap_steering_exit();
+  }
+
   // Host→panda donor VIN/config. Intercept; do not put 0x560 on the car.
   if (msg->addr == PREAP_RADAR_VIN_ADDR) {
     preap_apply_radar_vin_msg(msg);
@@ -776,6 +813,18 @@ static bool tesla_preap_tx_hook(const CANPacket_t *msg) {
   // Radar UDS on bus 1. Allow only the F190 read sequence while disengaged.
   if (msg->addr == PREAP_RADAR_UDS_ADDR) {
     return preap_f190_tx_ok(msg);
+  }
+
+  // A physical MAIN or an in-flight SET can reach the DI after takeover.
+  // Keep CANCEL available without authority; never let the host spoof MAIN.
+  if (preap_cooperative_steering && (msg->addr == 0x45U)) {
+    const uint8_t lever = msg->data[0] & 0x3FU;
+    const bool allow_set = (lever == 16U) && !preap_enable_pedal && get_longitudinal_allowed() &&
+                           safety.controls_allowed_lateral && !safety.steering_control_inhibited &&
+                           !preap_di_brake_pressed && !preap_brake_message_pressed;
+    if ((lever != 1U) && !allow_set) {
+      violation = true;
+    }
   }
 
   // DAS_steeringControl (0x488)
@@ -923,16 +972,12 @@ static safety_config tesla_preap_init(uint16_t param) {
   preap_pedal_calibration = calib_requested && !mixed_calib;
   preap_enable_pedal = GET_FLAG(param, PREAP_FLAG_ENABLE_PEDAL) && !preap_pedal_calibration && !mixed_calib;
   preap_radar_emulation = GET_FLAG(param, PREAP_FLAG_RADAR_EMULATION) && !preap_pedal_calibration && !mixed_calib;
-  preap_hands_on_pause = GET_FLAG(param, PREAP_FLAG_HANDS_ON_PAUSE) && !preap_pedal_calibration && !mixed_calib;
+  preap_cooperative_steering = GET_FLAG(param, PREAP_FLAG_COOPERATIVE_STEERING);
+  safety.preap.coop_epas_counter = 0xFFU;
+  safety.preap.coop_stw_counter = 0xFFU;
   preap_pedal_bus = GET_FLAG(param, PREAP_FLAG_PEDAL_BUS_ZERO) ? 0U : 2U;
-  {
-    const unsigned int encoded_level = ((unsigned int)param >> PREAP_HANDS_ON_LEVEL_SHIFT) & PREAP_HANDS_ON_LEVEL_MASK;
-    preap_hands_on_disengage_level = (encoded_level == 0U) ? PREAP_HANDS_ON_DISENGAGE_LEVEL : (int)encoded_level;
-  }
   safety.steering_control_inhibited = false;
   preap_hands_on_level = 0;
-  preap_hands_on_clear_timing = false;
-  preap_hands_on_clear_ts = 0U;
   preap_gear = 4;
   preap_gear_prev = 4;
   preap_doors_open = false;
@@ -1028,7 +1073,7 @@ static safety_config tesla_preap_init(uint16_t param) {
 const safety_hooks tesla_preap_hooks = {
   .init = tesla_preap_init,
   .rx = tesla_preap_rx_hook,
-  .rx_all = tesla_preap_gtw_emulation,  // must see ALL CAN traffic for radar GTW forwarding
+  .rx_all = tesla_preap_rx_all,
   .tx = tesla_preap_tx_hook,
   .fwd = tesla_preap_fwd_hook,
   .get_counter = tesla_preap_get_counter,
