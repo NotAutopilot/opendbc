@@ -26,7 +26,6 @@ def _apply_modern_tesla_v1_capabilities(ret: structs.CarParamsSP) -> structs.Car
   ret.madsMainCruiseAllowed = False
   ret.madsUnifiedEngagementMode = False
   ret.madsFullSettingsAvailable = bool(ret.flags & TeslaFlagsSP.HAS_VEHICLE_BUS)
-  ret.madsHandsOnPauseAvailable = False
   ret.preapLateralEngagementMode = structs.CarParamsSP.PreapLateralEngagementMode.independent
   if not ret.madsFullSettingsAvailable:
     ret.madsSteeringMode = structs.CarParamsSP.MadsSteeringMode.disengage

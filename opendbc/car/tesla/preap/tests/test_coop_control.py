@@ -12,15 +12,20 @@ from opendbc.car.tesla.values import CruiseButtons
 from opendbc.safety.tests.libsafety import libsafety_py
 
 
+@pytest.fixture(autouse=True)
+def stock_config(monkeypatch):
+  monkeypatch.setattr('opendbc.car.tesla.preap.carstate.nap_conf', SimpleNamespace(use_pedal=False, pedal_factor=1.0, pedal_can_zero=False))
+
+
 class SteeringRig:
-  def __init__(self, speed=10):
+  def __init__(self, speed=10, *, cooperative=True):
     cp = CarInterface.get_non_essential_params(PREAP_PLATFORM)
     cp.openpilotLongitudinalControl = False
-    cp.safetyConfigs[0].safetyParam = PREAP_FLAG_COOPERATIVE_STEERING
+    cp.safetyConfigs[0].safetyParam = PREAP_FLAG_COOPERATIVE_STEERING if cooperative else 0
     self.ci = CarInterface(cp, CarInterface.get_non_essential_params_sp(cp, PREAP_PLATFORM))
     self.cc = structs.CarControl(latActive=True)
     self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, PREAP_FLAG_COOPERATIVE_STEERING)
+    self.safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, cp.safetyConfigs[0].safetyParam)
     self.safety.init_tests()
     self.safety.set_mads_params(True, False, False)
     self.packer = CANPacker('tesla_preap')
@@ -78,13 +83,13 @@ class SteeringRig:
 def test_angle_tx_yield_release_and_active_lane_change(sign):
   rig = SteeringRig()
   rig.cc.actuators.steeringAngleDeg = 4 * sign
-  for i in range(60):
+  for i in range(360):
     output, mode = rig.tick(torque=-2 * sign if i < 20 else 0, epas=i % 4 == 0)
     if i % 2 == 0:
       assert mode == 1
     if i in (18, 19):
-      assert output.cooperativeOffsetDeg == pytest.approx(-2 * sign)
-      assert output.steeringAngleDeg == pytest.approx(2 * sign)
+      assert output.steeringAngleDeg * sign < -2
+      assert output.steeringAngleDeg - output.cooperativeOffsetDeg == pytest.approx(4 * sign)
   assert output.cooperativeOffsetDeg == pytest.approx(0, abs=1e-5)
   assert output.steeringAngleDeg == pytest.approx(4 * sign)
   rig.cc.laneChangeActive = True
@@ -110,11 +115,28 @@ def test_takeover_between_sends_prevents_silent_rearm(takeover):
   assert abs(output.steeringAngleDeg) < 0.01
 
 
+def test_standard_takeover_blocks_held_main_and_stale_lateral_request():
+  rig = SteeringRig(cooperative=False)
+  rig.ci.CS.engagement.enableDoublePull = False
+  assert rig.tick(hands=1)[1] == 1
+  assert rig.stalk == [CruiseButtons.SET_ACCEL]
+  rig.tick(hands=2)
+  assert rig.stalk == [CruiseButtons.CANCEL]
+  assert rig.tick()[1] == 0
+  rig.tick(hands=2, main=True)
+  assert rig.stalk == [CruiseButtons.CANCEL]
+  assert rig.tick(main=True)[1] == 0
+  assert not rig.ci.CS.cruiseEnabled
+  rig.cc.latActive = False
+  rig.tick()
+  rig.cc.latActive = True
+  assert rig.tick(main=True)[1] == 1
+
+
 @pytest.fixture
-def stock_rig(monkeypatch):
+def stock_rig():
   rig = SteeringRig()
   rig.ci.CS.engagement.enableDoublePull = False
-  monkeypatch.setattr('opendbc.car.tesla.preap.carstate.nap_conf', SimpleNamespace(use_pedal=False, pedal_factor=1.0))
   return rig
 
 
@@ -172,10 +194,11 @@ def test_highway_rate_limited_turn_progresses_then_stale_epas_disables():
   rig = SteeringRig(speed=30)
   rig.cc.actuators.steeringAngleDeg = 5
   for i in range(80):
-    output, mode = rig.tick(torque=-2, epas=i % 4 == 0)
+    output, mode = rig.tick(torque=-1, epas=i % 4 == 0)
     if mode is not None:
       assert mode == 1
-  assert 3.0 < output.steeringAngleDeg < 5.0
+  assert 0.0 < output.steeringAngleDeg < 4.0
+  assert output.steeringAngleDeg - output.cooperativeOffsetDeg == pytest.approx(5.0)
   for _ in range(9):
     output, mode = rig.tick(epas=False)
   assert mode == 0 and output.cooperativeOffsetDeg == 0

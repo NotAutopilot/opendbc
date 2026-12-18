@@ -6,7 +6,7 @@ from opendbc.car.tesla.preap.carcontroller import (
   apply_preap_steer_angle_limits,
   init_preap_can,
 )
-from opendbc.car.tesla.preap.constants import HANDS_ON_DISENGAGE_LEVEL_DEFAULT, get_hands_on_disengage_level
+from opendbc.car.tesla.preap.constants import HANDS_ON_DISENGAGE_LEVEL
 from opendbc.car.tesla.preap.coop_steering import CooperativeSteering
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.preap.sp.platform import preap_cooperative_steering
@@ -24,15 +24,8 @@ class PreAPCarController(CarControllerBase):
     self._panda_steer_allowed = False
     self._stock_cc_granted = False
     self._panda_angle_synced = False
-    safety_param = 0
-    if getattr(self.CP, "safetyConfigs", None):
-      safety_param = int(getattr(self.CP.safetyConfigs[0], "safetyParam", 0) or 0)
-    self._hands_on_disengage_level = get_hands_on_disengage_level(safety_param)
     self._coop = CooperativeSteering() if preap_cooperative_steering(CP) else None
-    self._coop_blocked = False
-    self._coop_offset = 0.0
-    if self._coop is not None:
-      self._hands_on_disengage_level = HANDS_ON_DISENGAGE_LEVEL_DEFAULT
+    self._steering_blocked = False
 
     CANBUS.powertrain = CANBUS.party
     CANBUS.autopilot_powertrain = CANBUS.autopilot_party
@@ -52,11 +45,6 @@ class PreAPCarController(CarControllerBase):
   def set_panda_steer_allowed(self, allowed: bool) -> None:
     self._panda_steer_allowed = bool(allowed)
 
-  def _limit_angle(self, request, state, enabled):
-    return apply_preap_steer_angle_limits(
-      request, self.apply_angle_last, state.vEgoRaw, state.steeringAngleDeg,
-      enabled, CarControllerParams, self.VM, panda_angle_synced=self._panda_angle_synced)
-
   def update(self, CC, CC_SP, CS, now_nanos):
     del CC_SP
     actuators = CC.actuators
@@ -67,37 +55,31 @@ class PreAPCarController(CarControllerBase):
     # Panda only stores an enabled angle once controls are allowed. Until
     # card reports that, keep the command on the measured wheel so the first
     # allowed frame is inside the VM rate window.
-    lat_requested = CC.latActive and CS.hands_on_level < self._hands_on_disengage_level
-    steer_enabled = lat_requested and self._panda_steer_allowed
-
-    if self._coop is not None:
-      # Observe takeover even between 50 Hz sends. A recovered sample or
-      # returning Panda permission must not resume the same active request.
-      if not CC.latActive:
-        self._coop_blocked = False
-      elif not CS.coop_steering_valid or not lat_requested or (self._panda_angle_synced and not self._panda_steer_allowed):
-        self._coop_blocked = True
-      steer_enabled &= not self._coop_blocked
-      if not steer_enabled:
+    # Observe takeover even between 50 Hz sends. Recovered feedback must
+    # never reactivate the same lateral request.
+    if not CC.latActive:
+      self._steering_blocked = False
+    elif CS.hands_on_level >= HANDS_ON_DISENGAGE_LEVEL or CS.out.steeringDisengage:
+      self._steering_blocked = True
+    elif self._coop is not None and (not CS.coop_steering_valid or (self._panda_angle_synced and not self._panda_steer_allowed)):
+      self._steering_blocked = True
+    steer_enabled = CC.latActive and self._panda_steer_allowed and not self._steering_blocked
+    if not steer_enabled:
+      self._panda_angle_synced = False
+      if self._coop is not None:
         self._coop.reset()
-        self._coop_offset = 0.0
-        self._panda_angle_synced = False
 
-    if self.frame % 2 == 0:
+    if self.frame % CarControllerParams.STEER_STEP == 0:
       request = actuators.steeringAngleDeg
-      baseline = self._limit_angle(request, CS.out, steer_enabled)
-      angle = baseline
       if self._coop is not None and steer_enabled:
         lane = int(CC.leftBlinker) - int(CC.rightBlinker) if CC.laneChangeActive else 0
-        # Bias the absolute target, not the rate-limited step. Repeatedly
-        # subtracting yield from each small step could stall a highway turn.
-        target = self._coop.update(request, CS.out.steeringAngleDeg, CS.out.steeringTorque, CS.out.vEgoRaw, lane, self.VM)
-        if target != request:
-          angle = self._limit_angle(target, CS.out, True)
-        self._coop_offset = angle - baseline
-      self.apply_angle_last = angle
+        self.apply_angle_last = self._coop.update(request, self.apply_angle_last, CS.out, lane, self.VM)
+      else:
+        self.apply_angle_last = apply_preap_steer_angle_limits(
+          request, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg,
+          steer_enabled, CarControllerParams, self.VM, panda_angle_synced=self._panda_angle_synced)
       self._panda_angle_synced = steer_enabled
-      cntr = (self.frame // 2) % 16
+      cntr = (self.frame // CarControllerParams.STEER_STEP) % 16
       can_sends.append(self.tesla_can.create_steering_control(cntr, self.apply_angle_last, steer_enabled))
       can_sends.append(self.tesla_can.create_epas_control(cntr, 1))
 
@@ -154,7 +136,7 @@ class PreAPCarController(CarControllerBase):
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last
     if self._coop is not None:
-      new_actuators.cooperativeOffsetDeg = self._coop_offset
+      new_actuators.cooperativeOffsetDeg = self._coop.applied_offset
 
     self.frame += 1
     return new_actuators, can_sends

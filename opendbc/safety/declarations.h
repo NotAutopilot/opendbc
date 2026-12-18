@@ -294,7 +294,6 @@ typedef struct {
   bool enable_pedal;
   bool radar_emulation;
   bool pedal_calibration;
-  bool hands_on_pause;
   bool cooperative_steering;
   bool coop_epas_valid;
   bool coop_stw_valid;
@@ -304,10 +303,7 @@ typedef struct {
   uint32_t coop_epas_ts;
   uint32_t coop_stw_ts;
   uint8_t pedal_bus;
-  int hands_on_disengage_level;
   int hands_on_level;
-  bool hands_on_clear_timing;
-  uint32_t hands_on_clear_ts;
   int pedal_can;
   int gear;
   int gear_prev;

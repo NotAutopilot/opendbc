@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packed-CAN seatbelt, pedal coexistence, and hands-on level tests for Pre-AP."""
+"""Packed-CAN seatbelt, pedal coexistence, and steering takeover tests for Pre-AP."""
 import unittest
 from unittest.mock import PropertyMock, patch
 
@@ -10,7 +10,6 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.preap.sp.platform import PREAP_FLAG_COOPERATIVE_STEERING
 from opendbc.car.tesla.values import CruiseButtons
-from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 ForceDisable = structs.CarStateSP.PreapLateralIntent.forceDisable
 LATCHED = (("SDM1", {"SDM_bcklDrivStatus": 1}),)
@@ -150,16 +149,14 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     self.assertEqual(intent.preapLongitudinalIntent, structs.CarStateSP.PreapLongitudinalIntent.disable)
     self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
 
-  def test_zero_max_survives_cancel_and_unadmitted_hands_until_park(self):
+  def test_zero_max_survives_cancel_until_park(self):
     CI = self._make_interface(pedal=True)
-    CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
     self._update(CI, [*LATCHED, ("ESP_B", {"ESP_vehicleSpeed": 0, "ESP_vehicleSpeedQF": 3})], stalk=CruiseButtons.DECEL_SET)
     CS, _ = self._double_pull(CI)
     self.assertTrue(CS.enableLongControl)
     self.assertEqual(CS.cruiseState.speed, 0.0)
     CS, _ = self._update(CI, stalk=CruiseButtons.CANCEL)
     self.assertFalse(CS.cruiseState.enabled)
-    CS, _ = self._update(CI, hands=2)
     self.assertEqual(CS.cruiseState.speedCluster, 0.0)
     CS, _ = self._update(CI, gear=1)
     self.assertEqual(CS.cruiseState.speed, -1.0)
@@ -214,7 +211,6 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     for interruption in ("host", "hands", "door", "belt", "brake", "quality", "gap", "reversal", "duplicate", "conflated"):
       with self.subTest(interruption=interruption):
         CI = self._make_interface(pedal=True)
-        CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
         self._second_pull(CI)
         CI.CS.pedal_gesture_blocked = interruption == "host"
         extra = list(LATCHED)
@@ -297,36 +293,32 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     CS, _ = self._update(CI)
     self.assertFalse(CS.enableLongControl)
 
-  def test_coalesced_hands_clear_inhibits_pulls_for_one_second(self):
-    for active in (False, True):
-      with self.subTest(active=active):
-        CI = self._make_interface(pedal=True)
-        CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
-        self._second_pull(CI)
-        if active:
-          self._update(CI)
-        clear_ns = self._millis * 1_000_000 + 50_900_000
+  def test_takeover_in_same_batch_as_recovery_and_pull_requires_new_gesture(self):
+    for pedal in (False, True):
+      with self.subTest(pedal=pedal):
+        CI = self._make_interface(pedal=pedal)
+        CI.CS.engagement.enableDoublePull = True
+        self._update(CI, stalk=CruiseButtons.MAIN)
+        self._update(CI)
         extra = [*LATCHED, ("EPAS_sysStatus", {"EPAS_handsOnLevel": 0, "EPAS_eacStatus": 1})]
-        CS, _ = self._update(CI, extra, hands=2, t=clear_ns)
-        self.assertTrue(CS.cruiseState.enabled)
-        self.assertEqual(CS.enableLongControl, active)
-        self.assertFalse(CS.steeringDisengage)
-        for ms in range(100, 1000, 100):
-          button = CruiseButtons.MAIN if ms in (100, 300) else CruiseButtons.IDLE
-          CS, _ = self._update(CI, stalk=button, t=clear_ns + ms * 1_000_000)
-          self.assertEqual(CS.enableLongControl, active)
-        # A press 0.8 ms before expiry must not become the first pull.
-        CS, _ = self._update(CI, stalk=CruiseButtons.MAIN, t=clear_ns + 999_200_000)
-        self.assertEqual(CS.enableLongControl, active)
-        CS, _ = self._update(CI, t=clear_ns + 1_050_000_000)
-        self.assertEqual(CS.enableLongControl, active)
-        self.assertEqual(CS.cruiseState.speed, 20.0 if active else -1.0)
-        self._update(CI, stalk=CruiseButtons.MAIN, t=clear_ns + 1_100_000_000)
-        CS, _ = self._update(CI, t=clear_ns + 1_150_000_000)
+        CS, intent = self._update(CI, extra, hands=2, stalk=CruiseButtons.MAIN)
+        self.assertTrue(CS.steeringDisengage)
+        self.assertFalse(CS.cruiseState.enabled)
         self.assertFalse(CS.enableLongControl)
-        self._update(CI, stalk=CruiseButtons.MAIN, t=clear_ns + 1_200_000_000)
-        CS, _ = self._update(CI, t=clear_ns + 1_250_000_000)
-        self.assertTrue(CS.enableLongControl)
+        self.assertFalse(CS.buttonEvents)
+        self.assertEqual(intent.preapLateralIntent, ForceDisable)
+        for button in (CruiseButtons.MAIN, CruiseButtons.IDLE):
+          CS, recovered = self._update(CI, stalk=button)
+          self.assertFalse(CS.steeringDisengage)
+          self.assertFalse(CS.cruiseState.enabled)
+          self.assertFalse(CS.enableLongControl)
+          self.assertEqual(recovered.preapIntentSequence, intent.preapIntentSequence)
+        CS, fresh = self._update(CI, stalk=CruiseButtons.MAIN)
+        self.assertTrue(CS.cruiseState.enabled)
+        self.assertFalse(CS.enableLongControl)
+        self.assertEqual(fresh.preapLateralIntent, structs.CarStateSP.PreapLateralIntent.mainCruiseRequest)
+        CS, _ = self._update(CI)
+        self.assertFalse(CS.enableLongControl)
 
   def test_conflated_cancel_preempts_main(self):
     CI = self._make_interface(pedal=True)
@@ -337,19 +329,25 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     self.assertEqual(intent.preapLateralIntent, ForceDisable)
     self.assertEqual(CS.cruiseState.speed, 20.0)
 
-  def test_active_hands_pause_keeps_max_but_epas_fault_revokes_it(self):
-    CI = self._make_interface(pedal=True)
-    CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
-    self._double_pull(CI)
-    CS, _ = self._update(CI, hands=2, stalk=CruiseButtons.RES_ACCEL)
-    self.assertFalse(CS.steeringDisengage)
-    self.assertTrue(CS.enableLongControl)
-    self.assertAlmostEqual(CS.cruiseState.speed, 20.0, places=5)
-    CS, _ = self._update(CI, [*LATCHED, ("EPAS_sysStatus", {"EPAS_eacStatus": 3})])
-    self.assertTrue(CS.steerFaultPermanent)
-    self.assertFalse(CS.enableLongControl)
-    self.assertEqual(CS.cruiseState.speed, -1.0)
-    self.assertEqual(CS.cruiseState.speedCluster, -1.0)
+  def test_steering_takeover_and_epas_fault_revoke_active_pedal_and_max(self):
+    for status, hands, error in ((1, 2, 0), (1, 3, 0), (3, 0, 0), (0, 0, 6)):
+      with self.subTest(status=status, hands=hands, error=error):
+        CI = self._make_interface(pedal=True)
+        CS, _ = self._double_pull(CI)
+        self.assertTrue(CS.enableLongControl)
+        epas = {"EPAS_eacStatus": status, "EPAS_handsOnLevel": hands, "EPAS_eacErrorCode": error}
+        CS, intent = self._update(CI, [*LATCHED, ("EPAS_sysStatus", epas)], stalk=CruiseButtons.RES_ACCEL)
+        self.assertTrue(CS.steeringDisengage)
+        self.assertEqual(CS.steerFaultPermanent, status == 3)
+        self.assertFalse(CS.cruiseState.enabled)
+        self.assertFalse(CS.enableLongControl)
+        self.assertEqual(CS.cruiseState.speed, -1.0)
+        self.assertEqual(CS.cruiseState.speedCluster, -1.0)
+        self.assertEqual(intent.preapLateralIntent, ForceDisable)
+        self.assertEqual(intent.preapLongitudinalIntent, structs.CarStateSP.PreapLongitudinalIntent.disable)
+        CS, _ = self._update(CI)
+        self.assertFalse(CS.cruiseState.enabled)
+        self.assertFalse(CS.enableLongControl)
 
   def test_missing_sdm1_is_unlatched_and_does_not_poison_can_valid(self):
     CI = self._make_interface()
@@ -421,44 +419,17 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
       self.assertFalse(CS.seatbeltUnlatched)
       self.assertEqual(CI.CS.pedal.interceptor_state, 5)
 
-  def test_default_safety_param_disengages_at_level_two(self):
-    for hands, should_disengage in ((1, False), (2, True), (3, True)):
-      with self.subTest(hands=hands):
+  def test_obsolete_safety_bits_cannot_change_takeover_threshold(self):
+    for bits in (1 << 8, 8 | (3 << 8)):
+      with self.subTest(bits=bits):
         CI = self._make_interface()
-        CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=hands)
-        self.assertEqual(CS.steeringDisengage, should_disengage)
-
-  def test_encoded_level_one_trips_at_one_not_zero(self):
-    CI = self._make_interface()
-    CI.CP.safetyConfigs[0].safetyParam = 1 << 8
-    CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=0)
-    self.assertFalse(CS.steeringDisengage)
-    CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=1)
-    self.assertTrue(CS.steeringDisengage)
-
-  def test_encoded_level_three_does_not_trip_at_two(self):
-    CI = self._make_interface()
-    CI.CP.safetyConfigs[0].safetyParam = 3 << 8
-    CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=2)
-    self.assertFalse(CS.steeringDisengage)
-    CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=3)
-    self.assertTrue(CS.steeringDisengage)
-
-  def test_pause_gate_clears_disengage_at_configured_level(self):
-    CI = self._make_interface()
-    CI.CP.safetyConfigs[0].safetyParam = 2 << 8
-    CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
-    CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=2)
-    self.assertFalse(CS.steeringDisengage)
-
-  def test_pause_gate_level_three_does_not_trip_at_two(self):
-    CI = self._make_interface()
-    CI.CP.safetyConfigs[0].safetyParam = 3 << 8
-    CI.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
-    CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=2)
-    self.assertFalse(CS.steeringDisengage)
-    CS, _ = self._update(CI, extra=[("SDM1", {"SDM_bcklDrivStatus": 1})], hands=3)
-    self.assertFalse(CS.steeringDisengage)
+        CI.CP.safetyConfigs[0].safetyParam = bits
+        CS, _ = self._update(CI, hands=1, stalk=CruiseButtons.MAIN)
+        self.assertFalse(CS.steeringDisengage)
+        self.assertTrue(CS.cruiseState.enabled)
+        CS, _ = self._update(CI, hands=2)
+        self.assertTrue(CS.steeringDisengage)
+        self.assertFalse(CS.cruiseState.enabled)
 
 
 if __name__ == "__main__":

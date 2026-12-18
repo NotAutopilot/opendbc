@@ -136,6 +136,10 @@ class PreAPEngagement:
           return []
     else:
       if cruise_buttons == CruiseButtons.MAIN and prev_cruise_buttons != CruiseButtons.MAIN:
+        # A pull coincident with takeover must not undo the disengagement
+        # or publish a setCruise press. The physical lever still tracks MAIN.
+        if self.prev_steering_disengage:
+          return []
         self._handle_stock_pull(curr_time_ms, long_control_allowed, di_cruise_state)
       if self.pending_enable and curr_time_ms - self.stalk_pull_time_ms > self.double_pull_window_ms:
         self.pending_enable = False

@@ -19,7 +19,7 @@ class TeslaFlagsSP(IntFlag):
   PREAP_RADAR_NOSECONE = 128
   PREAP_PEDAL_CALIB_AVAILABLE = 256
   PREAP_PEDAL_BUS_ZERO = 512
-  PREAP_HANDS_ON_PAUSE = 1024
+  # 1024 retired; do not reuse.
 
 
 class MadsScreenButtonType:

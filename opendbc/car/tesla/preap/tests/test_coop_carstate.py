@@ -1,6 +1,7 @@
 """Pre-AP steering input and stalk admission through the production CAN parsers."""
 import math
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from opendbc.can import CANPacker
@@ -15,6 +16,7 @@ class TestCoopCarState(unittest.TestCase):
   def setUp(self):
     self.packer = CANPacker("tesla_preap")
     self.now = 10_000_000_000
+    self.enterContext(patch("opendbc.car.tesla.preap.carstate.nap_conf", SimpleNamespace(use_pedal=False, pedal_factor=1.0, pedal_can_zero=False)))
     self.enterContext(patch("opendbc.car.tesla.preap.carstate._current_time_millis", side_effect=lambda: self.now // 1_000_000))
     self.epas_counter = 0
     self.wheel_counter = 0
@@ -25,6 +27,7 @@ class TestCoopCarState(unittest.TestCase):
   @staticmethod
   def interface(safety_param, flags=0):
     cp = CarInterface.get_non_essential_params(PREAP_PLATFORM)
+    cp.openpilotLongitudinalControl = False
     cp.safetyConfigs[0].safetyParam = safety_param
     sp = structs.CarParamsSP()
     sp.flags = int(flags)
@@ -80,7 +83,6 @@ class TestCoopCarState(unittest.TestCase):
         self.assertFalse(state.enableLongControl)
 
   def test_held_override_blocks_subsequent_pulls_and_longitudinal(self):
-    self.ci.CP_SP.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
     self.update(self.epas(), self.wheel(), main=True)
     self.update(self.wheel())
     state, _ = self.update(self.epas(), self.wheel(), main=True)

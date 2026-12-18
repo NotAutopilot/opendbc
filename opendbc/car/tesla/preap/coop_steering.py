@@ -1,56 +1,100 @@
+"""Pre-AP adaptation of dzid26 and hiimisaac's virtual torsion bar (sunnypilot/opendbc#588).
+
+Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+See LICENSE.md for licensing terms.
+"""
 import math
 
-from opendbc.car.lateral import get_max_angle_vm
+from opendbc.car import DT_CTRL, rate_limit, structs
+from opendbc.car.lateral import apply_steer_angle_limits_vm
+from opendbc.car.tesla.preap.carcontroller import apply_preap_steer_angle_limits
 from opendbc.car.tesla.values import CarControllerParams
 from opendbc.car.vehicle_model import VehicleModel
 
 
+DT = DT_CTRL * CarControllerParams.STEER_STEP
+LIMITS = CarControllerParams.ANGLE_LIMITS
+ENTRY_ACCEL = 300.0  # deg/s²
 DEADZONE_NM = 0.5
-FULL_YIELD_NM = 2.0
-MAX_YIELD_DEG = 2.0
-MAX_VM_FRACTION = 0.10
+TORQUE_RANGE = 2.5 - DEADZONE_NM
+MAX_LAT_ACCEL = 2.0  # m/s² at full driver input
+DELTA_PER_NM = min(125.0 * DT, LIMITS.MAX_ANGLE_RATE / TORQUE_RANGE)  # deg/frame/Nm
+
+
+def _bound(value: float, limit: float) -> float:
+  return min(limit, max(-limit, value))
 
 
 class CooperativeSteering:
-  """Yield toward the measured wheel at 50 Hz. The caller owns takeover and final angle limits."""
+  """Blend signed driver torque with the model at 50 Hz, downstream of takeover checks."""
 
   def __init__(self) -> None:
     self.reset()
 
   def reset(self) -> None:
+    self._delta = 0.0
     self._offset = 0.0
     self._nudge = 0
+    self.applied_offset = 0.0
 
-  def update(self, baseline: float, measured: float, torque: float, speed: float, lane: int, VM: VehicleModel) -> float:
-    """Angles in degrees and torque in Nm are left-positive; lane is +1 left, -1 right or 0 inactive."""
-    if (not math.isfinite(baseline) or not math.isfinite(measured) or not math.isfinite(torque)
-        or not math.isfinite(speed) or speed < 1.0 or lane not in (-1, 0, 1)):
-      self.reset()
-      return baseline if math.isfinite(baseline) else measured
-
-    # A held nudge is not a new correction when the automated lane change finishes.
+  def _update_offset(self, torque: float, speed: float, lane: int, upstream_step: float, VM: VehicleModel) -> None:
+    # A held lane-change nudge is not another steering request. Opposing torque still works.
     nudge = lane or self._nudge
     self._nudge = nudge if nudge * torque > DEADZONE_NM else 0
-
-    gap = measured - baseline
-    direction = math.copysign(1.0, gap)
-    opposition = direction * torque
-    previous = max(0.0, direction * self._offset)
-    if (self._nudge or lane * gap > 0.0 or gap == 0.0 or opposition < -DEADZONE_NM
-        or (opposition <= DEADZONE_NM and previous == 0.0)):
+    if self._nudge or lane * self._offset > 0.0:
       self._offset = 0.0
-      return baseline
+    if self._nudge:
+      return
 
-    vm_limit = get_max_angle_vm(speed, VM, CarControllerParams)
-    if not math.isfinite(vm_limit) or vm_limit <= 0.0:
-      self.reset()
-      return baseline
+    effort = torque - _bound(torque, DEADZONE_NM)
+    if effort == 0.0 and self._offset == 0.0:
+      return
+    curvature = MAX_LAT_ACCEL / max(1.0, speed)**2
+    full_angle = math.degrees(VM.get_steer_from_curvature(curvature, speed, 0.0))
+    gain = min(full_angle, LIMITS.STEER_ANGLE_MAX) / TORQUE_RANGE
+    target = _bound(effort, TORQUE_RANGE) * gain
+    # The spring's holding torque makes the offset decay on release. A stronger
+    # push can increase the response rate, but cannot move the target farther.
+    holding = self._offset / gain
+    step = _bound(target - self._offset, abs(effort - holding) * DELTA_PER_NM)
+    if step * upstream_step > 0.0:
+      step -= _bound(upstream_step, abs(step))
+    self._offset += step
 
-    # Limit stored displacement too: a shrinking gap or speed envelope must not leave windup.
-    cap = min(MAX_YIELD_DEG, MAX_VM_FRACTION * vm_limit, abs(gap))
-    fraction = min(1.0, max(0.0, opposition - DEADZONE_NM) / (FULL_YIELD_NM - DEADZONE_NM))
-    target = cap * fraction
-    # Full travel takes 200 ms to yield and 400 ms to return, unless the envelope closes sooner.
-    amount = min(cap, previous + cap / 10, max(target, previous - cap / 20))
-    self._offset = direction * amount
-    return measured if amount == abs(gap) else baseline + self._offset
+  def update(self, request: float, last_sent: float, state: structs.CarState, lane: int, VM: VehicleModel) -> float:
+    wheel = state.steeringAngleDeg
+    speed = state.vEgoRaw
+    if self._delta == 0.0:
+      # Panda anchors the first enabled packet to the current wheel, not the last disabled packet.
+      last_sent = _bound(wheel, LIMITS.STEER_ANGLE_MAX)
+      self._upstream = self._ramped = self._baseline = last_sent
+
+    # Keep a separate model trajectory. Feeding the driver's offset back into
+    # this limiter would accumulate the same torque on every steering send.
+    self._upstream = apply_steer_angle_limits_vm(request, self._upstream, speed, wheel, True, CarControllerParams, VM)
+    self._delta = min(self._delta + ENTRY_ACCEL * DT**2, LIMITS.MAX_ANGLE_RATE)
+    self._ramped = rate_limit(self._upstream, self._ramped, -self._delta, self._delta)
+
+    # Pre-AP also clips the target to the measured wheel. Blend against the
+    # reachable no-torque command, not an upstream angle far beyond that clip:
+    # otherwise an invisible offset can surface after the driver releases.
+    previous = self._baseline
+    neutral = rate_limit(self._ramped, previous, -self._delta, self._delta)
+    self._baseline = apply_preap_steer_angle_limits(neutral, previous, speed, wheel, True, CarControllerParams, VM)
+    self._update_offset(state.steeringTorque, state.vEgo, lane, self._baseline - previous, VM)
+    if self._offset == 0.0 and previous == last_sent:
+      self.applied_offset = 0.0
+      return self._baseline
+
+    # Final resume ramp starts at the transmitted angle so a clipped command
+    # cannot keep advancing unseen while the driver releases the wheel.
+    target = self._baseline + self._offset
+    combined = rate_limit(target, last_sent, -self._delta, self._delta)
+    angle = apply_preap_steer_angle_limits(combined, last_sent, speed, wheel, True, CarControllerParams, VM)
+    error = target - angle
+    if error * self._offset > 0.0:
+      self._offset -= _bound(error, abs(self._offset))
+
+    # controlsd subtracts only the driver contribution when testing for saturation.
+    self.applied_offset = angle - self._baseline
+    return angle

@@ -1,15 +1,8 @@
 from opendbc.car import structs
 from opendbc.car.tesla.preap import interface as nap_interface
-from opendbc.car.tesla.preap.constants import (
-  HANDS_ON_DISENGAGE_LEVEL_DEFAULT,
-  HANDS_ON_LEVEL_SHIFT,
-  parse_hands_on_level_param,
-)
 from opendbc.car.tesla.preap.interface import get_preap_accel_limits
 from opendbc.car.tesla.preap.sp.platform import PREAP_FLAG_COOPERATIVE_STEERING, PREAP_PLATFORM, is_preap_platform
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
-
-PREAP_FLAG_HANDS_ON_PAUSE = 8
 
 __all__ = [
   "PREAP_PLATFORM",
@@ -45,12 +38,6 @@ class _CapnpSink:
         raise
 
 
-def _pack_hands_on_level(level: int) -> int:
-  if level == HANDS_ON_DISENGAGE_LEVEL_DEFAULT:
-    return 0
-  return int(level) << HANDS_ON_LEVEL_SHIFT
-
-
 def get_preap_params(ret, fingerprint):
   nap_interface.get_preap_params(_CapnpSink(ret), fingerprint)
   try:
@@ -58,18 +45,12 @@ def get_preap_params(ret, fingerprint):
   except ImportError:
     return ret
   try:
-    params = Params()
-    pause = params.get_bool("TeslaPreapHandsOnPause")
-    cooperative = params.get_bool("TeslaPreapCooperativeSteering")
-    level = parse_hands_on_level_param(params.get("TeslaPreapHandsOnLevel"))
+    cooperative = Params().get_bool("TeslaPreapCooperativeSteering")
   except (OSError, UnknownKeyName, RuntimeError):
     return ret
 
-  # Never combine a resumable pause with a hard steering takeover.
-  if cooperative and not pause:
+  if cooperative:
     ret.safetyConfigs[0].safetyParam |= PREAP_FLAG_COOPERATIVE_STEERING
-  elif pause and not cooperative:
-    ret.safetyConfigs[0].safetyParam |= PREAP_FLAG_HANDS_ON_PAUSE | _pack_hands_on_level(level)
   return ret
 
 
@@ -80,7 +61,6 @@ def get_preap_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP) -
   ret.madsMainCruiseInputKind = structs.CarParamsSP.MadsMainCruiseInputKind.momentary
   ret.madsRequired = True
   ret.teslaCoopSteeringAvailable = False
-  ret.madsHandsOnPauseAvailable = True
   ret.madsMainCruiseAllowed = False
   ret.madsUnifiedEngagementMode = False
   ret.madsSteeringMode = structs.CarParamsSP.MadsSteeringMode.remainActive
@@ -89,12 +69,6 @@ def get_preap_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP) -
   ret.flags &= ~int(TeslaFlagsSP.MADS_SCREEN_BUTTON_3_FINGER | TeslaFlagsSP.MADS_SCREEN_BUTTON_4_FINGER |
                     TeslaFlagsSP.MADS_SCREEN_BUTTON_5_FINGER)
   ret.flags &= ~int(TeslaFlagsSP.PREAP_RADAR_PRESENT)
-  ret.flags &= ~int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
   if not bool(getattr(stock_cp, "radarUnavailable", True)):
     ret.flags |= int(TeslaFlagsSP.PREAP_RADAR_PRESENT)
-  safety_param = 0
-  if getattr(stock_cp, "safetyConfigs", None):
-    safety_param = int(getattr(stock_cp.safetyConfigs[0], "safetyParam", 0) or 0)
-  if safety_param & PREAP_FLAG_HANDS_ON_PAUSE and not safety_param & PREAP_FLAG_COOPERATIVE_STEERING:
-    ret.flags |= int(TeslaFlagsSP.PREAP_HANDS_ON_PAUSE)
   return ret

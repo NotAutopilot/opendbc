@@ -15,11 +15,11 @@ from opendbc.safety.tests.common import CANPackerSafety
 PREAP_FLAG_ENABLE_PEDAL = 1
 PREAP_FLAG_RADAR_EMULATION = 2
 PREAP_FLAG_RADAR_BEHIND_NOSECONE = 4
-PREAP_FLAG_HANDS_ON_PAUSE = 8
 PREAP_FLAG_PEDAL_BUS_ZERO = 1 << 5
 PREAP_FLAG_PEDAL_CALIBRATION = 1 << 6
 PREAP_FLAG_COOPERATIVE_STEERING = 1 << 7
-PREAP_HANDS_ON_LEVEL_SHIFT = 8
+RETIRED_PAUSE_BIT = 1 << 3
+RETIRED_LEVEL_SHIFT = 8
 
 # Stalk lever positions from tesla_preap.h / tesla_preap.dbc
 STALK_IDLE = 0
@@ -907,7 +907,7 @@ class TestTeslaPreAPPedalCalibration(unittest.TestCase):
     self._init(PREAP_FLAG_PEDAL_CALIBRATION | PREAP_FLAG_ENABLE_PEDAL)
     self._prime()
     self.assertFalse(self._tx(self._gas(2, 1, 0)))
-    self._init(PREAP_FLAG_PEDAL_CALIBRATION | PREAP_FLAG_HANDS_ON_PAUSE)
+    self._init(PREAP_FLAG_PEDAL_CALIBRATION | RETIRED_PAUSE_BIT)
     self._prime()
     self.assertFalse(self._tx(self._gas(2, 1, 0)))
 
@@ -915,7 +915,7 @@ class TestTeslaPreAPPedalCalibration(unittest.TestCase):
     for encoded in (1, 2, 3):
       for base in (PREAP_FLAG_PEDAL_CALIBRATION, PREAP_FLAG_PEDAL_CALIBRATION | PREAP_FLAG_PEDAL_BUS_ZERO):
         with self.subTest(encoded=encoded, base=base):
-          self._init(base | (encoded << PREAP_HANDS_ON_LEVEL_SHIFT))
+          self._init(base | (encoded << RETIRED_LEVEL_SHIFT))
           self._prime()
           self.assertFalse(self._tx(self._gas(2, 1, 0)))
           self.assertFalse(self._tx(self._gas(0, 1, 0)))
@@ -931,13 +931,11 @@ class TestTeslaPreAPPedalCalibration(unittest.TestCase):
     self.assertFalse(self._tx(self._gas(2, 1, 0)))
 
 
-class TestTeslaPreAPHandsOnPause(unittest.TestCase):
+class TestTeslaPreAPSteeringTakeover(unittest.TestCase):
   def setUp(self):
     self.packer = CANPackerSafety("tesla_preap")
     self.safety = libsafety_py.libsafety
-    self.cnt_epas = 0
-    self.cnt_angle = 0
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE)
+    self._init(0)
 
   def _init(self, flags):
     self.safety.set_safety_hooks(CarParams.SafetyModel.teslaPreap, flags)
@@ -1032,7 +1030,7 @@ class TestTeslaPreAPHandsOnPause(unittest.TestCase):
                 {"torque": 20.44}, {"torque": 20.45}, {"angle": 819.1}, {"fault": 1}, {"eac_status": 3},
                 {"eac_status": 4}, *({"eac_status": 0, "eac_error": code} for code in (3, 6, 7, 8, 9, 11))):
       with self.subTest(bad=bad):
-        self._start_coop(PREAP_FLAG_HANDS_ON_PAUSE | (3 << PREAP_HANDS_ON_LEVEL_SHIFT))
+        self._start_coop(RETIRED_PAUSE_BIT | (3 << RETIRED_LEVEL_SHIFT))
         for torque in (-2.99, 2.99):
           self._rx(self._epas(hands=1, torque=torque))
           self.assertTrue(self._tx(self._steer()))
@@ -1108,156 +1106,47 @@ class TestTeslaPreAPHandsOnPause(unittest.TestCase):
     self._rx(self._epas())
     self.assertFalse(self._tx(self._steer()))
 
-  def test_default_off_hands_on_exits(self):
-    self._init(0)
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
+  def test_hands_takeover_drops_both_until_fresh_pull_even_with_retired_bits(self):
+    for flags in (0, RETIRED_PAUSE_BIT, 3 << RETIRED_LEVEL_SHIFT, RETIRED_PAUSE_BIT | (3 << RETIRED_LEVEL_SHIFT)):
+      with self.subTest(flags=flags):
+        self._init(PREAP_FLAG_ENABLE_PEDAL | flags)
+        self._rx(self._epas(hands=1))
+        self._rx(self._stalk())
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        self.assertTrue(self._tx(self._gas_enable()))
+        self._rx(self._epas(hands=2))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.get_steering_control_inhibited())
+        self.assertFalse(self._tx(self._steer()))
+        self.assertFalse(self._tx(self._gas_enable()))
+        self._rx(self._idle())
+        self._rx(self._stalk())
+        self._rx(self._epas())
+        self.safety.set_timer(1000001)
+        self._rx(self._epas())
+        self._rx(self._stalk())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self.safety.get_controls_allowed())
+        self._rx(self._idle())
+        self._rx(self._stalk())
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        self.assertTrue(self._tx(self._gas_enable()))
 
-  def test_pause_inhibits_and_blocks_enabled_steer(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-    self.assertFalse(self._tx(self._steer(True)))
+  def test_epas_rejection_drops_active_pedal_and_steering(self):
+    for code in range(6, 10):
+      with self.subTest(code=code):
+        self._init(PREAP_FLAG_ENABLE_PEDAL)
+        self._rx(self._stalk())
+        self.assertTrue(self._tx(self._gas_enable()))
+        self._rx(self._epas(eac_status=0, eac_error=code))
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self._tx(self._gas_enable()))
+        self.assertFalse(self._tx(self._steer()))
 
-  def test_epas_reject_6_9_exits(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2, eac_status=0, eac_error=6))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-
-  def test_disabled_held_stalk_does_not_arm(self):
-    self._rx(self._epas(hands=2))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self._rx(self._stalk(True))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-
-  def test_door_while_paused_exits(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self._rx(self.packer.make_can_msg_safety("GTW_carState", 0, {"DOOR_STATE_FL": 1}))
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-
-  def test_gear_while_paused_exits(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self._rx(self.packer.make_can_msg_safety("DI_torque2", 0, {"DI_gear": 3}))
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-
-  def test_resume_1s_boundary(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.safety.set_timer(0)
-    self._rx(self._epas(hands=0))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.safety.set_timer(999999)
-    self._rx(self._epas(hands=0))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.safety.set_timer(1000000)
-    self._rx(self._epas(hands=0))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-
-  def test_frozen_config_mixed_calib_not_pause(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | PREAP_FLAG_PEDAL_CALIBRATION)
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-
-  def test_fresh_pull_rearms_after_release(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.safety.set_timer(0)
-    self._rx(self._epas(hands=0))
-    self.safety.set_timer(1000000)
-    self._rx(self._epas(hands=0))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self._rx(self._stalk(False))
-    self._rx(self._stalk(True))
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-
-  def test_door_clears_inhibit_and_fresh_pull_rearms(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self._rx(self.packer.make_can_msg_safety("GTW_carState", 0, {"DOOR_STATE_FL": 1}))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-    self._rx(self.packer.make_can_msg_safety("GTW_carState", 0, {"DOOR_STATE_FL": 0}))
-    self._rx(self._epas(hands=0))
-    self._rx(self._stalk(False))
-    self._rx(self._stalk(True))
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-
-  def test_paused_then_epas6_exits_inhibit(self):
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self._rx(self._epas(hands=2, eac_status=0, eac_error=6))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-
-  def test_pause_keeps_active_pedal_tx_and_blocks_enabled_steer(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | PREAP_FLAG_ENABLE_PEDAL)
-    self._rx(self._stalk(True))
-    self.safety.set_controls_allowed_lateral(True)
-    self.assertTrue(self._tx(self._gas_enable()))
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self._tx(self._gas_enable()))
-    self.assertFalse(self._tx(self._steer(True)))
-    self.assertTrue(self._tx(self._steer(False)))
-
-  def test_pause_does_not_start_inactive_long_or_pedal_tx(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | PREAP_FLAG_ENABLE_PEDAL)
-    self.safety.set_controls_allowed(False)
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self._tx(self._gas_enable()))
-    self.assertFalse(self._tx(self._steer(True)))
-    self._rx(self._idle())
-    self._rx(self._stalk(True))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self._tx(self._gas_enable()))
-    self.safety.set_timer(0)
-    self._rx(self._epas(hands=0))
-    self.safety.set_timer(1000000)
-    self._rx(self._epas(hands=0))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self._tx(self._gas_enable()))
-
-  def test_default_off_hands_on_drops_pedal_tx(self):
+  def test_fresh_pull_rearms_after_heartbeat_stale_prev(self):
     self._init(PREAP_FLAG_ENABLE_PEDAL)
-    self._rx(self._stalk(True))
-    self.safety.set_controls_allowed_lateral(True)
-    self.assertTrue(self._tx(self._gas_enable()))
-    self._rx(self._epas(hands=2))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-    self.assertFalse(self._tx(self._gas_enable()))
-    self.assertFalse(self._tx(self._steer(True)))
-
-  def test_pause_epas6_drops_active_pedal_tx(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | PREAP_FLAG_ENABLE_PEDAL)
-    self._rx(self._stalk(True))
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self._tx(self._gas_enable()))
-    self._rx(self._epas(hands=2, eac_status=0, eac_error=6))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self.safety.get_controls_allowed_lateral())
-    self.assertFalse(self._tx(self._gas_enable()))
-    self.assertFalse(self._tx(self._steer(True)))
-
-  def test_pause_fresh_pull_rearms_after_heartbeat_stale_prev(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | PREAP_FLAG_ENABLE_PEDAL)
     self._rx(self._stalk(True))
     self.assertTrue(self._tx(self._gas_enable()))
     # Board heartbeat withdrawal: libsafety does not run the 1Hz countdown.
@@ -1270,46 +1159,6 @@ class TestTeslaPreAPHandsOnPause(unittest.TestCase):
     self._rx(self._stalk(True))
     self.assertTrue(self._tx(self._gas_enable()))
 
-  def test_level_one_pauses_at_hands_one_not_zero(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | (1 << PREAP_HANDS_ON_LEVEL_SHIFT))
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=0))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-    self._rx(self._epas(hands=1))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-    self.assertFalse(self._tx(self._steer(True)))
-
-  def test_level_three_ignores_hands_two_pauses_at_three(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | (3 << PREAP_HANDS_ON_LEVEL_SHIFT))
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=2))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-    self._rx(self._epas(hands=3))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-    self.assertFalse(self._tx(self._steer(True)))
-
-  def test_explicit_encoded_two_matches_legacy_pause(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | (2 << PREAP_HANDS_ON_LEVEL_SHIFT))
-    self.safety.set_controls_allowed_lateral(True)
-    self._rx(self._epas(hands=1))
-    self.assertFalse(self.safety.get_steering_control_inhibited())
-    self._rx(self._epas(hands=2))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-
-  def test_level_one_keeps_active_long(self):
-    self._init(PREAP_FLAG_HANDS_ON_PAUSE | PREAP_FLAG_ENABLE_PEDAL | (1 << PREAP_HANDS_ON_LEVEL_SHIFT))
-    self._rx(self._stalk(True))
-    self.safety.set_controls_allowed_lateral(True)
-    self.assertTrue(self._tx(self._gas_enable()))
-    self._rx(self._epas(hands=1))
-    self.assertTrue(self.safety.get_steering_control_inhibited())
-    self.assertTrue(self._tx(self._gas_enable()))
-    self.assertFalse(self._tx(self._steer(True)))
 
 if __name__ == "__main__":
   unittest.main()

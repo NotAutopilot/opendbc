@@ -28,76 +28,18 @@ def test_saved_pedal_and_radar_params_produce_safety_param_3():
   assert not ret.pcmCruise
 
 
-def test_cooperation_ignores_pause_level_and_conflicts_fall_back_to_default():
-  from opendbc.car.tesla.preap.sp.platform import preap_cooperative_steering
+def test_cooperative_steering_is_opt_in_and_does_not_change_other_safety_bits():
+  from opendbc.car.tesla.preap.sp.platform import PREAP_FLAG_COOPERATIVE_STEERING, preap_cooperative_steering
   from openpilot.common.prefix import OpenpilotPrefix
 
   with OpenpilotPrefix():
     params = Params()
-    params.put("TeslaPreapHandsOnLevel", 3, block=True)
-    for coop, pause, expected in ((False, False, 0), (True, False, 128), (True, True, 0), (False, True, 8 | (3 << 8))):
-      params.put_bool("TeslaPreapCooperativeSteering", coop, block=True)
-      params.put_bool("TeslaPreapHandsOnPause", pause, block=True)
-      cp = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
-      assert cp.safetyConfigs[0].safetyParam & (128 | 8 | (3 << 8)) == expected
-      assert preap_cooperative_steering(cp) == (coop and not pause)
-
-
-def test_hands_on_pause_packs_legacy_level_two_without_level_bits():
-  from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
-
-  params = Params()
-  params.put_bool("TeslaPreapHandsOnPause", True, block=True)
-  params.put("TeslaPreapHandsOnLevel", 2, block=True)
-  ret = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
-  safety_param = int(ret.safetyConfigs[0].safetyParam)
-  assert safety_param & 8
-  assert ((safety_param >> 8) & 3) == 0
-  assert get_hands_on_disengage_level(safety_param) == 2
-  params.put_bool("TeslaPreapHandsOnPause", False, block=True)
-
-
-def test_hands_on_pause_retires_level_one_and_preserves_three():
-  from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
-
-  params = Params()
-  params.put_bool("TeslaPreapHandsOnPause", True, block=True)
-  params.put("TeslaPreapHandsOnLevel", 1, block=True)
-  ret = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
-  safety_param = int(ret.safetyConfigs[0].safetyParam)
-  assert safety_param & 8
-  assert ((safety_param >> 8) & 3) == 0
-  assert get_hands_on_disengage_level(safety_param) == 2
-
-  params.put("TeslaPreapHandsOnLevel", 3, block=True)
-  ret = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
-  safety_param = int(ret.safetyConfigs[0].safetyParam)
-  assert ((safety_param >> 8) & 3) == 3
-  assert get_hands_on_disengage_level(safety_param) == 3
-  params.put_bool("TeslaPreapHandsOnPause", False, block=True)
-
-
-def test_pause_off_does_not_pack_level_bits():
-  from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
-
-  params = Params()
-  params.put_bool("TeslaPreapHandsOnPause", False, block=True)
-  params.put("TeslaPreapHandsOnLevel", 1, block=True)
-  ret = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
-  safety_param = int(ret.safetyConfigs[0].safetyParam)
-  assert (safety_param & 8) == 0
-  assert ((safety_param >> 8) & 3) == 0
-  assert get_hands_on_disengage_level(safety_param) == 2
-
-
-def test_invalid_persisted_level_packs_legacy_two():
-  from opendbc.car.tesla.preap.constants import get_hands_on_disengage_level
-
-  params = Params()
-  params.put_bool("TeslaPreapHandsOnPause", True, block=True)
-  params.put("TeslaPreapHandsOnLevel", 0, block=True)
-  ret = interfaces[CAR.TESLA_MODEL_S_PREAP].get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
-  safety_param = int(ret.safetyConfigs[0].safetyParam)
-  assert ((safety_param >> 8) & 3) == 0
-  assert get_hands_on_disengage_level(safety_param) == 2
-  params.put_bool("TeslaPreapHandsOnPause", False, block=True)
+    interface = interfaces[CAR.TESLA_MODEL_S_PREAP]
+    default = interface.get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
+    assert not preap_cooperative_steering(default)
+    for enabled in (True, False):
+      params.put_bool("TeslaPreapCooperativeSteering", enabled, block=True)
+      cp = interface.get_non_essential_params(CAR.TESLA_MODEL_S_PREAP)
+      expected = PREAP_FLAG_COOPERATIVE_STEERING if enabled else 0
+      assert cp.safetyConfigs[0].safetyParam == default.safetyConfigs[0].safetyParam | expected
+      assert preap_cooperative_steering(cp) == enabled
