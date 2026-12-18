@@ -106,11 +106,16 @@ def test_angle_tx_yield_release_and_active_lane_change(sign):
   assert mode == 1 and output.cooperativeOffsetDeg * sign < 0
 
 
-@pytest.mark.parametrize('takeover', [{'torque': 3.0}, {'hands': 2}, {'hands': 3}, {'grant': False}])
-def test_takeover_between_sends_prevents_silent_rearm(takeover):
-  rig = SteeringRig()
+@pytest.mark.parametrize('takeover', [{'torque': 3.0}, {'torque': -3.0}, {'hands': 2}, {'hands': 3}, {'grant': False}])
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_takeover_between_sends_prevents_silent_rearm(takeover, confirmed):
+  rig = SteeringRig(speed=0)
   rig.cc.actuators.steeringAngleDeg = 3
   assert rig.tick(torque=-2)[1] == 1
+  if confirmed:
+    for i in range(40):
+      output, mode = rig.tick(torque=-2, epas=i % 4 == 3)
+    assert mode == 1 and output.cooperativeOffsetDeg < -14
   rig.tick(**takeover)
   output, mode = rig.tick()
   assert mode == 0 and output.cooperativeOffsetDeg == 0

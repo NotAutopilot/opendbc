@@ -19,9 +19,10 @@ DEADZONE_NM = 0.75
 CONFIRM_FRAMES = round(0.10 / DT)
 NUDGE_RELEASE_NM = 0.5
 TORQUE_RANGE = 2.5 - DEADZONE_NM
-MAX_LAT_ACCEL = 1.25  # m/s² at full driver input
-MAX_GAIN = 8.0  # deg/Nm
-DELTA_PER_NM = 60.0 * DT  # deg/frame/Nm
+MAX_LAT_ACCEL = 1.75  # m/s² at full effort; original 1 m/s² per Nm above the firmer deadzone
+MAX_GAIN = 32.0  # deg/Nm; 2 Nm of sustained torque spans the 40° wheel-relative window
+DELTA_PER_NM = 125.0 * DT  # deg/frame/Nm
+RETURN_FRACTION = 0.15  # retain the damped tune's low-speed release at 50 Hz
 
 
 def _bound(value: float, limit: float) -> float:
@@ -55,21 +56,30 @@ class CooperativeSteering:
     if direction != self._direction:
       self._direction = direction
       self._held_frames = 0
+      # Countersteering cancels the old request immediately. The final
+      # angle limiter still slews back from the last transmitted command.
+      if direction * self._offset < 0.0:
+        self._offset = 0.0
     if direction and self._held_frames < CONFIRM_FRAMES:
       self._held_frames += 1
       effort = 0.0
     if effort == 0.0 and self._offset == 0.0:
       return
+
     curvature = MAX_LAT_ACCEL / max(1.0, speed)**2
     full_angle = math.degrees(VM.get_steer_from_curvature(curvature, speed, 0.0))
-    # At low speeds the curvature limit alone makes the spring very soft:
-    # minor torque can build a large offset that persists through a reversal.
-    # Limit both travel and slew without delaying the measured torque.
     gain = min(full_angle / TORQUE_RANGE, MAX_GAIN)
     target = _bound(effort, TORQUE_RANGE) * gain
-    step = (target - self._offset) * min(DELTA_PER_NM / gain, 1.0)
-    if step * upstream_step > 0.0:
-      step -= _bound(upstream_step, abs(step))
+
+    # More low-speed travel must not slow the return when effort falls.
+    response = min(DELTA_PER_NM / gain, 1.0)
+    if abs(target) < abs(self._offset):
+      step = (target - self._offset) * max(response, RETURN_FRACTION)
+    else:
+      step = (target - self._offset) * response
+      # Don't add assistance twice if the model is already turning that way.
+      if step * upstream_step > 0.0:
+        step -= _bound(upstream_step, abs(step))
     self._offset += step
 
   def update(self, request: float, last_sent: float, state: structs.CarState, lane: int, VM: VehicleModel) -> float:

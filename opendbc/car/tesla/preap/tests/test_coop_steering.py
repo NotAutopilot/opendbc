@@ -51,8 +51,8 @@ def test_torque_moves_past_wheel_and_respects_speed_limits(vm, speed):
     assert right.tick(-2.5) == pytest.approx(-angle)
     assert 0 <= angle - prev <= max_step + 1e-6
     assert angle <= min(max_angle, 20.0)
-  expected = math.degrees(vm.get_steer_from_curvature(1.25 / max(1, speed)**2, speed, 0))
-  assert angle == pytest.approx(min(expected, 14.0), abs=0.005)
+  expected = math.degrees(vm.get_steer_from_curvature(1.75 / max(1, speed)**2, speed, 0))
+  assert angle == pytest.approx(min(expected, 20.0), abs=0.005)
   assert angle > 2.0
   assert left.tick(0.0) < angle
   for _ in range(45):
@@ -67,8 +67,8 @@ def test_torque_target_stops_growing_at_full_effort_and_reverses(vm):
     assert driver.tick(torque) == 0.0
   for _ in range(5):
     assert driver.tick(0.76) == 0.0
-  assert 0 < driver.tick(0.76) < 0.02
-  gain = math.degrees(vm.get_steer_from_curvature(1.25 / 20**2, 20, 0)) / 1.75
+  assert 0 < driver.tick(0.76) < 0.03
+  gain = math.degrees(vm.get_steer_from_curvature(1 / 20**2, 20, 0))
   for torque in (1.5, 2.5, 2.99, -2.5):
     for _ in range(160):
       driver.tick(torque)
@@ -88,12 +88,33 @@ def test_repeated_epas_torque_reversals_do_not_build_offset(vm, sign):
   for _ in range(40):
     driver.tick(1.75 * sign)
   assert driver.angle * sign > 7
+  # At 5 m/s the final limit is 5° per send. Cancel the old target
+  # without jumping across neutral or waiting to confirm the reversal.
   for _ in range(5):
     previous = driver.angle * sign
-    assert 0 < driver.tick(-1.75 * sign) * sign < previous
-  for _ in range(3):
-    driver.tick(-1.75 * sign)
-  assert driver.angle * sign < 0
+    assert driver.tick(-1.75 * sign) * sign == pytest.approx(max(0.0, previous - 5.0))
+  assert driver.tick(-1.75 * sign) * sign < 0
+
+
+@pytest.mark.parametrize('sign', [-1, 1])
+def test_sustained_push_leads_the_wheel_past_the_old_plateau(vm, sign):
+  # Route 17c: the model held -2.8° while the driver moved past the old
+  # 14° cooperative limit. A full push must still assist, not pull back.
+  driver = Driver(vm, 0, -2.8 * sign)
+  for _ in range(50):
+    driver.tick(0, -2.8 * sign)
+  for i in range(50):
+    driver.state.steeringAngleDeg = sign * min(-2.8 + i * 0.5, 13.5)
+    angle = driver.tick(2.0 * sign, -2.8 * sign)
+    if i >= 32:
+      assert 0 < (angle - driver.state.steeringAngleDeg) * sign <= 20.0
+  assert driver.coop.applied_offset * sign > 30.0
+
+  # Once the push stops the extra travel must not persist or change sign.
+  for _ in range(20):
+    previous = driver.angle * sign
+    assert -2.8 <= driver.tick(0, -2.8 * sign) * sign < previous
+  assert abs(driver.coop.applied_offset) < 1.5
 
 
 def test_brief_inputs_do_not_accumulate_across_release_or_reset(vm):
@@ -113,8 +134,8 @@ def test_same_direction_model_motion_is_not_added_twice(vm):
     driver.tick(0)
   for _ in range(5):
     assert driver.tick(1.5) == 0.0
-  assert driver.tick(1.5, 0.5) == pytest.approx(0.9)
-  assert driver.coop.applied_offset == pytest.approx(0.4)
+  assert driver.tick(1.5, 0.5) == pytest.approx(1.875)
+  assert driver.coop.applied_offset == pytest.approx(1.375)
 
 
 @pytest.mark.parametrize('sign', [-1, 1])
@@ -125,13 +146,13 @@ def test_opposing_input_is_not_hidden_behind_the_measured_wheel_clip(vm, sign):
   assert driver.angle * sign == 20.0
   for _ in range(5):
     assert driver.tick(-1.5 * sign, 120 * sign) * sign == 20.0
-  assert driver.tick(-1.5 * sign, 120 * sign) * sign == pytest.approx(19.1)
+  assert driver.tick(-1.5 * sign, 120 * sign) * sign == pytest.approx(18.125)
   # As the wheel catches up to the model, the earlier correction must not
   # grow out of a previously unreachable part of the model request.
   for _ in range(20):
     driver.state.steeringAngleDeg += 3 * sign
     driver.tick(0, 120 * sign)
-    assert abs(driver.coop.applied_offset) <= 0.9 + 1e-5
+    assert abs(driver.coop.applied_offset) <= 1.875 + 1e-5
 
 
 def test_measured_wheel_clip_does_not_store_unreachable_assistance(vm):
