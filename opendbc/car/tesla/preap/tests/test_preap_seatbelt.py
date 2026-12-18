@@ -108,14 +108,18 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     self.assertFalse(tick(torque=3.0).enableLongControl)
     self.assertFalse(tick().cruiseState.enabled)
 
-    pair()
-    self.assertTrue(tick(CruiseButtons.MAIN, torque=-3.0).steeringDisengage)
-    for _ in range(11):
-      self.assertFalse(tick(CruiseButtons.MAIN).enableLongControl)
-    self.assertFalse(tick().enableLongControl)
+    # Takeover must win both before SET and on the 250 ms threshold.
+    for ticks_before_takeover in (0, 4):
+      pair()
+      for _ in range(ticks_before_takeover):
+        self.assertFalse(tick(CruiseButtons.MAIN).enableLongControl)
+      self.assertTrue(tick(CruiseButtons.MAIN, torque=-3.0).steeringDisengage)
+      for _ in range(11):
+        self.assertFalse(tick(CruiseButtons.MAIN).enableLongControl)
+      self.assertFalse(tick().enableLongControl)
 
     pair()
-    for _ in range(9):
+    for _ in range(4):
       self.assertFalse(tick(CruiseButtons.MAIN).enableLongControl)
     held = tick(CruiseButtons.MAIN)
     self.assertTrue(held.enableLongControl)
@@ -167,18 +171,43 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     CI.CS.engagement.double_pull_window_ms = 400
     self._update(CI, stalk=CruiseButtons.RES_ACCEL, t=750_000_000)
     self._update(CI, t=800_000_000)
-    # 399.95 ms between pulls and 499.2 ms held. Flooring the endpoints
+    # 399.95 ms between pulls and 249.2 ms held. Flooring the endpoints
     # would reject the pair or replace the saved 73 kph with 72 kph.
     self._update(CI, stalk=CruiseButtons.MAIN, t=850_950_000)
     for ms in (950, 1050, 1150):
       self._update(CI, t=ms * 1_000_000)
     self._update(CI, stalk=CruiseButtons.MAIN, t=1_250_900_000)
-    for ms in (1350, 1450, 1550, 1650):
+    for ms in (1350, 1450):
       CS, _ = self._update(CI, stalk=CruiseButtons.MAIN, t=ms * 1_000_000)
       self.assertFalse(CS.enableLongControl)
-    CS, _ = self._update(CI, t=1_750_100_000)
+    CS, _ = self._update(CI, t=1_500_100_000)
     self.assertTrue(CS.enableLongControl)
     self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+
+  def test_431_ms_second_pull_sets_lower_speed_once_before_release(self):
+    CI = self._make_interface(pedal=True)
+    self._update(CI, stalk=CruiseButtons.RES_ACCEL)
+    self._second_pull(CI)
+    second_ms = self._millis
+    for elapsed in (101, 201):
+      CS, _ = self._update(CI, stalk=CruiseButtons.MAIN, t=(second_ms + elapsed) * 1_000_000)
+      self.assertFalse(CS.enableLongControl)
+      self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
+
+    slower = [*LATCHED, ("ESP_B", {"ESP_vehicleSpeed": 54, "ESP_vehicleSpeedQF": 3})]
+    CS, intent = self._update(CI, slower, stalk=CruiseButtons.MAIN, t=(second_ms + 301) * 1_000_000)
+    self.assertTrue(CS.enableLongControl)
+    self.assertEqual(intent.preapLongitudinalIntent, structs.CarStateSP.PreapLongitudinalIntent.enable)
+    self.assertAlmostEqual(CS.cruiseState.speed, 54 * CV.KPH_TO_MS, places=5)
+    sequence = intent.preapIntentSequence
+
+    # Neither a later MAIN nor release at 72 kph may recapture speed.
+    for elapsed, button in ((401, CruiseButtons.MAIN), (431, CruiseButtons.IDLE)):
+      CS, intent = self._update(CI, stalk=button, t=(second_ms + elapsed) * 1_000_000)
+      self.assertTrue(CS.enableLongControl)
+      self.assertEqual(intent.preapIntentSequence, sequence)
+      self.assertAlmostEqual(CS.cruiseState.speed, 54 * CV.KPH_TO_MS, places=5)
+      self.assertEqual(CS.cruiseState.speedCluster, CS.cruiseState.speed)
 
   def test_reordered_idle_does_not_repeat_held_deep_detent(self):
     CI = self._make_interface(pedal=True)
@@ -196,9 +225,9 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     CI = self._make_interface(pedal=True)
     self._update(CI, stalk=CruiseButtons.RES_ACCEL)
     self._second_pull(CI)
-    for _ in range(8):
+    for _ in range(4):
       self._update(CI, stalk=CruiseButtons.MAIN)
-    self._millis += 100
+    self._millis += 50
     CS, _ = CI.update(self._frames([("ESP_B", {"ESP_vehicleSpeed": 54, "ESP_vehicleSpeedQF": 3})], t=self._millis * 1_000_000))
     self.assertFalse(CS.enableLongControl)
     self.assertAlmostEqual(CS.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
