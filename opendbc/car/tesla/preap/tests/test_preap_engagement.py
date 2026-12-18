@@ -174,7 +174,7 @@ class TestPedalStalk(unittest.TestCase):
         self.assertEqual(eng.enableLongControl, enabled)
 
   def test_hold_uses_exact_can_interval(self):
-    for duration_ns, expected in ((499_999_999, 37.0), (500_000_000, 72.0)):
+    for duration_ns, expected in ((249_999_999, 37.0), (250_000_000, 72.0)):
       with self.subTest(duration_ns=duration_ns):
         eng = self._new()
         self._sample(800, B.RES_ACCEL)
@@ -184,8 +184,8 @@ class TestPedalStalk(unittest.TestCase):
         second_ns = 1_250_900_000
         self._sample(1250, B.MAIN, sample_ns=second_ns)
         self._sample(1450, B.MAIN)
-        self._sample(1650, B.MAIN)
-        self._sample(1750, B.IDLE, speed=20.0, sample_ns=second_ns + duration_ns)
+        self.assertFalse(eng.enableLongControl)
+        self._sample(1500, B.IDLE, speed=20.0, sample_ns=second_ns + duration_ns)
         self.assertTrue(eng.enableLongControl)
         self.assertEqual(eng.pedal_speed_kph, expected)
 
@@ -208,20 +208,21 @@ class TestPedalStalk(unittest.TestCase):
     self.assertFalse(eng.target_speed_initialized)
 
   def test_hold_captures_once_on_first_fresh_threshold_sample(self):
-    for duration, button, expected in ((499, B.IDLE, 37.0), (500, B.IDLE, 72.0), (500, B.MAIN, 72.0)):
+    for duration, button, expected in ((249, B.IDLE, 37.0), (250, B.IDLE, 72.0), (250, B.MAIN, 72.0)):
       with self.subTest(duration=duration, button=button):
         eng = self._new()
         self._sample(800, B.RES_ACCEL)
         self._sample(850, B.IDLE)
         self._pair()
-        self._sample(1450, B.MAIN)
-        self._sample(1650, B.MAIN)
+        self._sample(1350, B.MAIN)
+        self._sample(1250 + duration - 1, B.MAIN)
         self.assertFalse(eng.enableLongControl)
         self.assertEqual(eng.pedal_speed_kph, 37.0)
         self._sample(1250 + duration, button, speed=20.0)
         self.assertTrue(eng.enableLongControl)
-        self._sample(1850, button, speed=21.0)
-        self._sample(1900, B.IDLE, speed=22.0)
+        self.assertEqual(eng.pedal_speed_kph, expected)
+        self._sample(1600, button, speed=21.0)
+        self._sample(1650, B.IDLE, speed=22.0)
         self.assertTrue(eng.enableLongControl)
         self.assertEqual(eng.pedal_speed_kph, expected)
 
@@ -229,10 +230,9 @@ class TestPedalStalk(unittest.TestCase):
     eng = self._new()
     self._pair()
     self._sample(1450, B.MAIN)
-    self._sample(1650, B.MAIN)
-    self._sample(1750, B.MAIN, sample_ns=1_650_000_000)
+    self._sample(1500, B.MAIN, sample_ns=1_450_000_000)
     self.assertFalse(eng.enableLongControl)
-    self._sample(1760, B.MAIN, speed=20.0, sample_ns=1_750_000_000)
+    self._sample(1510, B.MAIN, speed=20.0, sample_ns=1_500_000_000)
     self.assertTrue(eng.enableLongControl)
     self.assertEqual(eng.pedal_speed_kph, 72.0)
 
