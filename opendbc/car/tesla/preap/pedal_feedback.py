@@ -1,5 +1,5 @@
 from opendbc.car.carlog import carlog
-from opendbc.car.tesla.preap.nap_conf import nap_conf, PEDAL_DI_PRESSED
+from opendbc.car.tesla.preap.nap_conf import nap_conf, PEDAL_DI_PRESSED, transform_pedal_to_di
 
 PEDAL_TIMEOUT_MS = 500
 
@@ -18,7 +18,7 @@ class PedalFeedback:
     self.timeout = True
     self.torque_level = 0.0
 
-  def update(self, gas_sensor_msg, curr_time_ms):
+  def update(self, gas_sensor_msg, curr_time_ms, pedal_factor: float):
     try:
       if not gas_sensor_msg:
         return False
@@ -30,8 +30,9 @@ class PedalFeedback:
       self.interceptor_state = int(gas_sensor_msg.get("STATE", 0))
       self.idx = int(gas_sensor_msg.get("IDX", 0))
 
-      self.interceptor_value = float(nap_conf.pedal_to_di(interceptor_gas))
-      self.interceptor_value2 = float(nap_conf.pedal_to_di(interceptor_gas2))
+      pedal_zero = nap_conf.pedal_zero_for_factor(pedal_factor)
+      self.interceptor_value = transform_pedal_to_di(interceptor_gas, pedal_zero, pedal_factor)
+      self.interceptor_value2 = transform_pedal_to_di(interceptor_gas2, pedal_zero, pedal_factor)
 
       if self.idx != self.prev_idx:
         self.last_seen_ms = curr_time_ms

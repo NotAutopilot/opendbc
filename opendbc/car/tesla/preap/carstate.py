@@ -283,7 +283,7 @@ def update_preap(cs, can_parsers, *, coop_disengage: bool = False):
 
   # Comma Pedal parsing
   gas_sensor = cp_ap_party.vl.get("GAS_SENSOR", {})
-  cs.pedal.update(gas_sensor, curr_time_ms)
+  cs.pedal.update(gas_sensor, curr_time_ms, pedal_factor)
   cs.pedal.update_torque(cp_pt.vl.get("DI_torque1", {}))
 
   cs.pedal_interceptor_value = cs.pedal.interceptor_value

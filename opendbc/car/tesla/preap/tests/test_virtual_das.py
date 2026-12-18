@@ -357,7 +357,7 @@ class TestVirtualDAS:
     controller_conf = SimpleNamespace(
       use_pedal=True,
       pedal_factor=1.0,
-      di_to_pedal=lambda pedal_di: pedal_di,
+      pedal_zero_for_factor=lambda factor: 0.0,
     )
     monkeypatch.setattr('opendbc.car.tesla.preap.carcontroller.nap_conf', controller_conf)
     controller.update(cc, cs, frame=1, tesla_can=None, can_bus_party=0)

@@ -5,7 +5,7 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
-from opendbc.car.tesla.preap.nap_conf import nap_conf
+from opendbc.car.tesla.preap.nap_conf import nap_conf, transform_di_to_pedal
 from opendbc.car.tesla.preap.interface import get_preap_accel_limits
 from opendbc.car.tesla.preap.constants import (
   PEDAL_RAMP_RATE_UP,
@@ -383,7 +383,7 @@ class PreAPLongController:
           )
           if handoff_slew_complete:
             self.preap_long_handoff_slew_active = False
-          pedal_cmd = nap_conf.di_to_pedal(self.prev_pedal_di)
+          pedal_cmd = transform_di_to_pedal(self.prev_pedal_di, nap_conf.pedal_zero_for_factor(pedal_factor), pedal_factor)
           command = tesla_can.create_pedal_command(pedal_cmd, enable=1)
           self._append_pedal_command(can_sends, CS, command)
           if pedal_action == PedalCommandAction.ACQUIRE and CS.pedal_first_enabled_mono_time == 0:

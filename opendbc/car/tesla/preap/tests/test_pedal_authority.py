@@ -23,7 +23,7 @@ def _pedal_conf():
   return SimpleNamespace(
     use_pedal=True,
     pedal_factor=1.0,
-    di_to_pedal=lambda pedal_di: pedal_di,
+    pedal_zero_for_factor=lambda factor: 0.0,
     get_pedal_profile_values=lambda: PEDAL_MAX_VALUES,
   )
 
@@ -34,7 +34,7 @@ def controller_env(monkeypatch):
   monkeypatch.setattr('opendbc.car.tesla.preap.virtual_das.nap_conf', _pedal_conf())
 
   feedback = PedalFeedback()
-  feedback.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 1}, 0)
+  feedback.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 1}, 0, 1.0)
   engagement = PreAPEngagement(double_pull_enabled=False, double_pull_window_ms=750)
   cs = SimpleNamespace(
     cruiseEnabled=False,
@@ -123,7 +123,7 @@ class _FirmwarePedalModel:
       "INTERCEPTOR_GAS2": 0.0,
       "STATE": self.state,
       "IDX": self.feedback_idx,
-    }, curr_time_ms)
+    }, curr_time_ms, 1.0)
 
 
 @pytest.mark.parametrize("initial_command_idx", range(16))
@@ -332,7 +332,7 @@ def test_reset_frames_preserve_coast_seed(controller_env):
   controller, cc, cs, tesla_can = controller_env
   _activate_longitudinal(cc, cs)
   cs.pedal_interceptor_value = 3.0
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 20)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 20, 1.0)
 
   sent = controller.update(cc, cs, frame=0, tesla_can=tesla_can, can_bus_party=0)
 
@@ -344,7 +344,7 @@ def test_reset_frames_preserve_coast_seed(controller_env):
 def test_controller_failure_drops_only_longitudinal_and_latches_unavailable(controller_env):
   controller, cc, cs, tesla_can = controller_env
   _activate_longitudinal(cc, cs)
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 20)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 20, 1.0)
 
   sent = []
   for frame in range(0, 10, 2):
@@ -434,11 +434,11 @@ def test_enabled_command_publishes_actual_counter_and_replay_timestamp(controlle
   assert cs.pedal_command_counter == _decode_pedal_command(second[0]).idx
   assert cs.pedal_first_enabled_mono_time == 123456789
 
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 40)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 40, 1.0)
   controller.update(cc, cs, frame=4, tesla_can=tesla_can, can_bus_party=0, now_nanos=222222222)
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 7}, 60)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 7}, 60, 1.0)
   controller.update(cc, cs, frame=6, tesla_can=tesla_can, can_bus_party=0, now_nanos=333333333)
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 8}, 80)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 8}, 80, 1.0)
   reacquired = controller.update(
     cc, cs, frame=8, tesla_can=tesla_can, can_bus_party=0, now_nanos=444444444,
   )
@@ -494,7 +494,7 @@ def test_timeout_rearm_requires_reset_then_advancing_healthy_feedback(controller
   controller, cc, cs, tesla_can = controller_env
   _activate_longitudinal(cc, cs)
 
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 20)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 7}, 20, 1.0)
   cs.pedal_timeout = cs.pedal.timeout
   reset = controller.update(cc, cs, frame=0, tesla_can=tesla_can, can_bus_party=0)
   assert len(reset) == 1
@@ -505,13 +505,13 @@ def test_timeout_rearm_requires_reset_then_advancing_healthy_feedback(controller
   assert len(second_reset) == 1
   assert not _decode_pedal_command(second_reset[0]).enabled
 
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 7}, 40)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 7}, 40, 1.0)
   cs.pedal_timeout = cs.pedal.timeout
   third_reset = controller.update(cc, cs, frame=4, tesla_can=tesla_can, can_bus_party=0)
   assert len(third_reset) == 1
   assert not _decode_pedal_command(third_reset[0]).enabled
 
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 8}, 60)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 8}, 60, 1.0)
   cs.pedal_timeout = cs.pedal.timeout
   enabled = controller.update(cc, cs, frame=6, tesla_can=tesla_can, can_bus_party=0)
   assert len(enabled) == 1
@@ -603,7 +603,7 @@ def test_gas_override_timeout_rearm_has_no_launch(controller_env):
   cs.out.gasPressed = False
   cs.out.aEgo = 0.1
   cc.longActive = True
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 9}, 4600)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 5, "IDX": 9}, 4600, 1.0)
   cs.pedal_timeout = cs.pedal.timeout
   reset = controller.update(cc, cs, frame=460, tesla_can=tesla_can, can_bus_party=0)
 
@@ -611,13 +611,13 @@ def test_gas_override_timeout_rearm_has_no_launch(controller_env):
   assert len(reset) == 1
   assert not _decode_pedal_command(reset[0]).enabled
 
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 9}, 4620)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 9}, 4620, 1.0)
   cs.pedal_timeout = cs.pedal.timeout
   second_reset = controller.update(cc, cs, frame=462, tesla_can=tesla_can, can_bus_party=0)
   assert len(second_reset) == 1
   assert not _decode_pedal_command(second_reset[0]).enabled
 
-  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 10}, 4640)
+  cs.pedal.update({"INTERCEPTOR_GAS": 0.0, "INTERCEPTOR_GAS2": 0.0, "STATE": 0, "IDX": 10}, 4640, 1.0)
   cs.pedal_timeout = cs.pedal.timeout
   first_enabled = controller.update(cc, cs, frame=464, tesla_can=tesla_can, can_bus_party=0)
   assert len(first_enabled) == 1

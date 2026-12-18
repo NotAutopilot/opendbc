@@ -333,18 +333,13 @@ class NAPConf:
   def pedal_calib_max(self, value):
     self._put_param_float(NAPParamKeys.PEDAL_CALIB_MAX, 'pedal_calib_max', value)
 
+  def pedal_zero_for_factor(self, factor: float) -> float:
+    """Use the same factor for the coast offset and the voltage conversion."""
+    return self._calib_zero_raw() - 1.0 / (factor or 1.0)
+
   @property
   def pedal_zero(self):
-    """Coast position: calib_zero - 1/factor"""
-    if _PARAMS_AVAILABLE:
-      calib_zero_val = _params.get(NAPParamKeys.PEDAL_CALIB_ZERO, return_default=True)
-      calib_zero = float(calib_zero_val) if calib_zero_val is not None else 0.0
-    else:
-      calib_zero = float(self._get('pedal_calib_zero', 0.0))
-    factor = self.pedal_factor
-    if factor == 0:
-      factor = 1.0
-    return calib_zero - 1.0 / factor
+    return self.pedal_zero_for_factor(self.pedal_factor)
 
   @pedal_zero.setter
   def pedal_zero(self, value):
@@ -369,12 +364,6 @@ class NAPConf:
 
   def get_pedal_profile_values(self):
     return PEDAL_MAX_VALUES
-
-  def di_to_pedal(self, val):
-    return transform_di_to_pedal(val, self.pedal_zero, self.pedal_factor)
-
-  def pedal_to_di(self, val):
-    return transform_pedal_to_di(val, self.pedal_zero, self.pedal_factor)
 
   def print_config(self):
     """Diagnostic dump to stdout (for CLI tools)."""

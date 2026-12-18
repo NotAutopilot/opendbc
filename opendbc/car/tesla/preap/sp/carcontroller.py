@@ -115,7 +115,7 @@ class PreAPCarController(CarControllerBase):
     # when radar is on. Empty VIN is 17 spaces (this-car passthrough);
     # position and EPAS still apply. Panda stays silent until all three
     # fragments arrive, so 10 Hz keeps that pause around 300 ms.
-    if nap_conf.radar_enabled and self.frame % 10 == 0:
+    if self.frame % 10 == 0 and nap_conf.radar_enabled:
       can_sends.append(self.tesla_can.create_radar_vin_msg(
         self.radar_vin_idx, nap_conf.radar_donor_vin, True,
         nap_conf.radar_position, nap_conf.radar_epas_type,
