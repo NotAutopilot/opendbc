@@ -105,8 +105,14 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     resumed = tick(torque=1.2)
     self.assertTrue(resumed.enableLongControl)
     self.assertAlmostEqual(resumed.cruiseState.speed, 73 * CV.KPH_TO_MS, places=5)
-    self.assertFalse(tick(torque=3.0).enableLongControl)
+    takeover = tick(torque=3.0)
+    self.assertFalse(takeover.enableLongControl or takeover.cruiseState.enabled)
+    self.assertEqual(takeover.cruiseState.speed, resumed.cruiseState.speed)
+    self.assertEqual(takeover.cruiseState.speedCluster, resumed.cruiseState.speedCluster)
     self.assertFalse(tick().cruiseState.enabled)
+    pair()
+    self.assertEqual(tick().cruiseState.speed, resumed.cruiseState.speed)
+    self.assertFalse(tick(torque=-3.0).enableLongControl)
 
     # Takeover must win both before SET and on the 250 ms threshold.
     for ticks_before_takeover in (0, 4):
@@ -116,7 +122,9 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
       self.assertTrue(tick(CruiseButtons.MAIN, torque=-3.0).steeringDisengage)
       for _ in range(11):
         self.assertFalse(tick(CruiseButtons.MAIN).enableLongControl)
-      self.assertFalse(tick().enableLongControl)
+      released = tick()
+      self.assertFalse(released.enableLongControl)
+      self.assertEqual(released.cruiseState.speed, resumed.cruiseState.speed)
 
     pair()
     for _ in range(4):
@@ -125,6 +133,22 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     self.assertTrue(held.enableLongControl)
     self.assertAlmostEqual(held.cruiseState.speed, 72 * CV.KPH_TO_MS, places=5)
     self.assertTrue(tick(rate=40).enableLongControl)
+
+    # A sensor fault while the driver is still overriding must invalidate MAX.
+    self.assertEqual(tick(torque=3.0).cruiseState.speed, held.cruiseState.speed)
+    invalid = tick(torque=3.0, rate=4095.5)
+    self.assertTrue(invalid.steeringDisengage)
+    self.assertEqual(invalid.cruiseState.speed, -1.0)
+    self.assertEqual(tick().cruiseState.speedCluster, -1.0)
+
+    for raw in (0, 4094, 4095):
+      self.assertGreater(tick(CruiseButtons.RES_ACCEL).cruiseState.speed, 0)
+      self.assertEqual(tick(torque=raw * 0.01 - 20.5).cruiseState.speed, -1.0)
+      tick()
+
+    self.assertGreater(tick(CruiseButtons.RES_ACCEL).cruiseState.speed, 0)
+    self._millis += 51  # 101 ms between samples; both sensors expired.
+    self.assertEqual(tick().cruiseState.speed, -1.0)
 
   def test_pedal_max_publishes_on_detent_release_and_brake(self):
     CI = self._make_interface(pedal=True)
@@ -358,8 +382,8 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
     self.assertEqual(intent.preapLateralIntent, ForceDisable)
     self.assertEqual(CS.cruiseState.speed, 20.0)
 
-  def test_steering_takeover_and_epas_fault_revoke_active_pedal_and_max(self):
-    for status, hands, error in ((1, 2, 0), (1, 3, 0), (3, 0, 0), (0, 0, 6)):
+  def test_takeover_preserves_max_unless_epas_faults(self):
+    for status, hands, error, expected in ((1, 2, 0, 20.0), (1, 3, 0, 20.0), (3, 0, 0, -1.0), (0, 0, 6, -1.0), (3, 2, 0, -1.0)):
       with self.subTest(status=status, hands=hands, error=error):
         CI = self._make_interface(pedal=True)
         CS, _ = self._double_pull(CI)
@@ -370,8 +394,8 @@ class TestPreAPSeatbeltAndHandsOn(unittest.TestCase):
         self.assertEqual(CS.steerFaultPermanent, status == 3)
         self.assertFalse(CS.cruiseState.enabled)
         self.assertFalse(CS.enableLongControl)
-        self.assertEqual(CS.cruiseState.speed, -1.0)
-        self.assertEqual(CS.cruiseState.speedCluster, -1.0)
+        self.assertEqual(CS.cruiseState.speed, expected)
+        self.assertEqual(CS.cruiseState.speedCluster, expected)
         self.assertEqual(intent.preapLateralIntent, ForceDisable)
         self.assertEqual(intent.preapLongitudinalIntent, structs.CarStateSP.PreapLongitudinalIntent.disable)
         CS, _ = self._update(CI)

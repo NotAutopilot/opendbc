@@ -90,10 +90,10 @@ class PreAPEngagement:
     self.reset_pedal_speed()
 
   def handle_steering_disengage(self, steering_disengage):
-    """Reset engagement on steering disengage rising edge."""
+    """A wheel takeover cancels control and gestures, not the saved MAX."""
     if steering_disengage and not self.prev_steering_disengage:
       self._disengage()
-      self.reset_pedal_speed()
+      self._detent_from = None
     self.prev_steering_disengage = steering_disengage
 
   def _disengage(self) -> None:

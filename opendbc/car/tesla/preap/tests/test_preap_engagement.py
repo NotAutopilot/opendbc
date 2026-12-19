@@ -430,17 +430,24 @@ class TestPedalStalk(unittest.TestCase):
         self.assertFalse(eng.target_speed_initialized)
         self.assertFalse(eng.enableLongControl)
 
+  def test_takeover_while_disengaged_preserves_even_zero_max(self):
+    eng = self._new()
+    self._sample(800, B.DECEL_2ND, speed=0.5)
+    self._sample(850, B.IDLE)
+    eng.handle_steering_disengage(True)
+    eng.handle_steering_disengage(False)
+    self.assertTrue(eng.target_speed_initialized)
+    self.assertEqual(eng.pedal_speed_kph, 0.0)
+    self.assertFalse(eng.cruiseEnabled or eng.enableLongControl)
+
   def test_fault_or_drive_exit_clears_max_and_pending_request(self):
-    for cause in ("steering", "pedal", "gear"):
+    for cause in ("pedal", "gear"):
       with self.subTest(cause=cause):
         eng = self._new()
         self._sample(800, B.RES_ACCEL)
         self._sample(850, B.IDLE)
         self._pair()
-        if cause == "steering":
-          eng.handle_steering_disengage(True)
-          eng.handle_steering_disengage(False)
-        elif cause == "pedal":
+        if cause == "pedal":
           eng.handle_pedal_unavailable()
         else:
           eng.check_can_engage(False, structs.CarState.GearShifter.park, False)

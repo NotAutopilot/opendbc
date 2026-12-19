@@ -4,7 +4,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.tesla.preap.carstate import get_preap_can_parsers, update_preap
+from opendbc.car.tesla.preap.carstate import epas_torque_valid, get_preap_can_parsers, update_preap
 from opendbc.car.tesla.preap.constants import HANDS_ON_DISENGAGE_LEVEL
 from opendbc.car.tesla.preap.engagement import PreAPEngagement
 from opendbc.car.tesla.preap.nap_conf import nap_conf
@@ -165,6 +165,8 @@ class PreAPCarState(CarStateBase):
     self._coop_pull_blocked = self._coop
     if self._coop:
       self._coop_last_batch_ns = 0
+      self._coop_feedback_valid = False
+      self._coop_epas_takeover = False
       self._coop_epas = _SteeringSensor()
       self._coop_wheel = _SteeringSensor()
 
@@ -176,7 +178,7 @@ class PreAPCarState(CarStateBase):
     # steering from that snapshot or from a clock regression.
     now = cp._last_update_nanos
     valid = now > self._coop_last_batch_ns
-    if self.coop_steering_valid:
+    if self._coop_feedback_valid:
       # A late CAN batch cannot retroactively bridge a feedback outage.
       valid &= self._coop_epas.fresh(now) and self._coop_wheel.fresh(now)
     self._coop_last_batch_ns = max(now, self._coop_last_batch_ns)
@@ -184,15 +186,18 @@ class PreAPCarState(CarStateBase):
     # Consume every sample, including same-timestamp frames. A later healthy
     # frame may restore sensor health, but cannot undo a takeover this tick.
     epas = cp.vl_all["EPAS_sysStatus"]
+    takeover = False
     for stamp, counter, torque, hands, status, error, fault, angle in zip(
       cp.ts_nanos_all["EPAS_sysStatus"]["EPAS_sysStatusCounter"], epas["EPAS_sysStatusCounter"],
       epas["EPAS_torsionBarTorque"], epas["EPAS_handsOnLevel"], epas["EPAS_eacStatus"], epas["EPAS_eacErrorCode"],
       epas["EPAS_steeringFault"], epas["EPAS_internalSAS"], strict=True,
     ):
-      # Raw torque 0, 4094 and 4095 all lie outside the open ±3 Nm interval.
-      safe = (-3.0 < torque < 3.0 and hands < HANDS_ON_DISENGAGE_LEVEL and not fault and -819.200012 <= angle <= 819
-              and status in (0, 1, 2) and not (status == 0 and error in (3, 6, 7, 8, 9, 11)))
-      self._coop_epas.observe(stamp, counter, safe)
+      # Track a driver's override separately from missing or faulty feedback.
+      self._coop_epas_takeover = abs(torque) >= 3.0 or hands >= HANDS_ON_DISENGAGE_LEVEL or (status == 0 and error == 3)
+      takeover |= self._coop_epas_takeover
+      healthy = (epas_torque_valid(torque) and 0 <= hands <= 3 and not fault and -819.200012 <= angle <= 819
+                 and status in (0, 1, 2) and not (status == 0 and error in (6, 7, 8, 9, 11)))
+      self._coop_epas.observe(stamp, counter, healthy)
       valid &= self._coop_epas.fresh(now)
 
     wheel = cp.vl_all["STW_ANGLHP_STAT"]
@@ -207,7 +212,9 @@ class PreAPCarState(CarStateBase):
       valid &= self._coop_wheel.fresh(now)
       rapid |= abs(rate) >= _COOP_MAIN_RATE_LIMIT
 
-    self.coop_steering_valid = valid and self._coop_epas.fresh(now) and self._coop_wheel.fresh(now)
+    self._coop_feedback_valid = valid and self._coop_epas.fresh(now) and self._coop_wheel.fresh(now)
+    # Between EPAS frames keep the last override level, not the entire previous batch.
+    self.coop_steering_valid = self._coop_feedback_valid and not (takeover or self._coop_epas_takeover)
     # Rapid steering blocks new pulls only; it is not itself a takeover.
     self._coop_pull_blocked = not self.coop_steering_valid or rapid
 
@@ -237,7 +244,8 @@ class PreAPCarState(CarStateBase):
     cruise_before = bool(self.engagement.cruiseEnabled)
     structs.CarState = _DeprecatedCarStateForwarder
     try:
-      ret = update_preap(self, can_parsers, coop_disengage=self._coop and not self.coop_steering_valid)
+      ret = update_preap(self, can_parsers, coop_disengage=self._coop and not self.coop_steering_valid,
+                         coop_fault=self._coop and not self._coop_feedback_valid)
     finally:
       structs.CarState = _REAL_CAR_STATE
     if isinstance(ret, _DeprecatedCarStateForwarder):
