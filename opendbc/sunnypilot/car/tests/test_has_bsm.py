@@ -27,6 +27,10 @@ class TestHasBsm(unittest.TestCase):
       CP_SP = CarInterface.get_params_sp(CP, car_name, fingerprint, [], False, False, False)
       self.assertEqual(has_bsm(CP, CP_SP), present or addr is None)
 
+  def test_preap_has_no_bsm(self):
+    CP = interfaces["TESLA_MODEL_S_PREAP"].get_non_essential_params("TESLA_MODEL_S_PREAP")
+    self.assertFalse(has_bsm(CP, None))
+
   def test_has_bsm_enhanced_toyota(self):
     for car_name, alpha_long, stock_longitudinal, smart_dsu, enhanced in (
       ("TOYOTA_PRIUS_TSS2", False, False, False, True),

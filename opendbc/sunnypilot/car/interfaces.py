@@ -98,7 +98,7 @@ BSM_FLAGS = {
 
 def has_bsm(CP: structs.CarParams, CP_SP: structs.CarParamsSP | None) -> bool:
   if CP.brand == "tesla":
-    return True
+    return not is_preap_platform(CP)
   if CP.brand == "rivian":
     return CP_SP is not None and bool(CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
   if CP.brand == "toyota" and CP_SP is not None and bool(CP_SP.flags & ToyotaFlagsSP.ENHANCED_BSM):
